@@ -145,6 +145,246 @@ void GenfitTrack::OrderHits(const edm4hep::Track& track, bool skipTrackOrdering)
 }
 
 /**
+ * @brief Rebuild the trajectory order of a looping track.
+ *
+ * OrderHits sorts by distance from the innermost hit, which is only valid up to the first
+ * turning point: for a looper the hits of later turns interleave in distance. The trajectory
+ * order is rebuilt here from the geometry alone: the fitted circle center separates the turns
+ * by radius (an energy-losing track spirals inward, so the trajectory visits the turns from the
+ * largest radius to the smallest), and within one turn the hits follow the unwrapped angle
+ * around that center. The rotation sense is chosen by the spiral signature: the correct sense
+ * makes the radius decrease along the sequence (energy loss), with the z advance following the
+ * angle advance. Non-loopers keep the distance order, and so do ambiguous cases (a tie between
+ * the two senses).
+ */
+void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
+
+  if (m_looperOrderDone) {
+    return;
+  }
+  m_looperOrderDone = true;
+
+  auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hits.size();
+  if (N < 3) {
+    return;
+  }
+
+  std::vector<Point2D_xy> points_xy;
+  std::vector<double> z_val;
+  points_xy.reserve(N);
+  z_val.reserve(N);
+  for (const auto& hit : hits) {
+    const auto pos = hit.getPosition();
+    points_xy.emplace_back(pos.x, pos.y);
+    z_val.push_back(pos.z);
+  }
+
+  FastCircleFit circle(points_xy);
+  const double rho = circle.rho();
+  if (!std::isfinite(rho) || rho <= 0.) {
+    return;
+  }
+
+  const auto& p0 = hits[0].getPosition();
+  const double Bz = m_fieldMap->getBz(TVector3(p0.x * dd4hep::mm, p0.y * dd4hep::mm, p0.z * dd4hep::mm)) /
+                    (dd4hep::tesla / dd4hep::kilogauss);
+  const double pT = std::abs(0.3 * Bz * rho) / 1000.0; // rho in mm -> m
+  if (!(pT < pTThresholdGeV)) {
+    return; // not a looper: the distance order stands
+  }
+
+  constexpr double kTwoPi = 6.28318530717958647692;
+  const double x0 = circle.x0();
+  const double y0 = circle.y0();
+  std::vector<double> phi_val(N), r_val(N);
+  for (std::size_t i = 0; i < N; ++i) {
+    phi_val[i] = std::atan2(points_xy[i].y - y0, points_xy[i].x - x0);
+    r_val[i] = std::hypot(points_xy[i].x - x0, points_xy[i].y - y0);
+  }
+
+  // Anchor: the hit closest to the reference point, i.e. the start of the trajectory for a
+  // track produced at the interaction point.
+  std::size_t anchor = 0;
+  double dMin = std::numeric_limits<double>::max();
+  for (std::size_t i = 0; i < N; ++i) {
+    const auto p = hits[i].getPosition();
+    const double d = (TVector3(p.x * dd4hep::mm, p.y * dd4hep::mm, p.z * dd4hep::mm) - m_vpReferencePoint).Mag();
+    if (d < dMin) {
+      dMin = d;
+      anchor = i;
+    }
+  }
+
+  // Turns: bands in radius around the circle center, largest first (the trajectory spirals
+  // inward), with the same radial tolerance as the z-phi chain selection.
+  constexpr double kRTol = 5.0; // [mm]
+  std::vector<std::size_t> byRadius(N);
+  std::iota(byRadius.begin(), byRadius.end(), std::size_t{0});
+  std::ranges::sort(byRadius, [&r_val](std::size_t a, std::size_t b) { return r_val[a] > r_val[b]; });
+  std::vector<std::vector<std::size_t>> bands;
+  for (const std::size_t idx : byRadius) {
+    if (bands.empty() || std::abs(r_val[bands.back().front()] - r_val[idx]) > kRTol) {
+      bands.push_back({idx});
+    } else {
+      bands.back().push_back(idx);
+    }
+  }
+
+  auto wrap = [&kTwoPi](double a) { return a - kTwoPi * std::round(a / kTwoPi); };
+
+  // One candidate sequence per rotation sense: turn by turn (outermost first), within one turn
+  // by increasing angle in the given sense. The trajectory starts at the hit of the first turn
+  // closest to the reference point; later turns are entered at the angle closest to the exit of
+  // the previous one.
+  auto build = [&](double dir) {
+    std::vector<std::size_t> seq;
+    seq.reserve(N);
+    double prevPhi = phi_val[anchor];
+    bool firstBand = true;
+    for (const auto& band : bands) {
+      std::vector<std::size_t> rest = band;
+      std::size_t best = 0;
+      double bestD = std::numeric_limits<double>::max();
+      for (std::size_t k = 0; k < rest.size(); ++k) {
+        double d;
+        if (firstBand) {
+          // trajectory start: the hit of this turn closest to the reference point
+          const auto p = hits[rest[k]].getPosition();
+          d = (TVector3(p.x * dd4hep::mm, p.y * dd4hep::mm, p.z * dd4hep::mm) - m_vpReferencePoint).Mag();
+        } else {
+          d = std::abs(wrap(phi_val[rest[k]] - prevPhi));
+        }
+        if (d < bestD) {
+          bestD = d;
+          best = k;
+        }
+      }
+      firstBand = false;
+      double cur = phi_val[rest[best]];
+      seq.push_back(rest[best]);
+      rest.erase(rest.begin() + best);
+      while (!rest.empty()) {
+        std::size_t next = rest.size();
+        double bestAdvance = std::numeric_limits<double>::max();
+        for (std::size_t k = 0; k < rest.size(); ++k) {
+          const double adv = wrap(phi_val[rest[k]] - cur) * dir;
+          if (adv > 1e-9 && adv < bestAdvance) {
+            bestAdvance = adv;
+            next = k;
+          }
+        }
+        if (next == rest.size()) {
+          break; // turn complete
+        }
+        cur = phi_val[rest[next]];
+        seq.push_back(rest[next]);
+        rest.erase(rest.begin() + next);
+      }
+      for (const std::size_t idx : rest) {
+        seq.push_back(idx); // never drop hits
+      }
+      prevPhi = cur;
+    }
+    return seq;
+  };
+
+  auto score = [&](const std::vector<std::size_t>& seq) {
+    double s = 0.;
+    // z only breaks ties when it actually moves: at theta ~ 90 deg its advance is noise.
+    double zSpan = 0.;
+    for (const std::size_t i : seq) {
+      zSpan = std::max(zSpan, std::abs(z_val[i] - z_val[seq.front()]));
+    }
+    const bool useZ = zSpan > 10.;
+    for (std::size_t k = 1; k < seq.size(); ++k) {
+      const std::size_t i = seq[k - 1], j = seq[k];
+      const double dpsi = wrap(phi_val[j] - phi_val[i]);
+      const double dr = r_val[j] - r_val[i];
+      const double dz = z_val[j] - z_val[i];
+      if (std::abs(dpsi) > kTwoPi / 4.) {
+        s -= 2.; // jump: not consecutive along the trajectory
+      }
+      if (dr > 1.0) {
+        s -= 1.; // radius grew: not along an energy-losing spiral
+      } else if (dr < -1.0) {
+        s += 1.;
+      }
+      if (useZ && std::abs(dz) > 1. && std::abs(dpsi) > 1e-6 && (dz > 0.) == (dpsi > 0.)) {
+        s += 0.5; // z advances with the angle (helix)
+      }
+    }
+    return s;
+  };
+
+  const auto seqPos = build(1.);
+  const auto seqNeg = build(-1.);
+  const double sPos = score(seqPos), sNeg = score(seqNeg);
+  // Ambiguity: prefer the sense along which the spiral shrinks (energy loss); if that is a tie
+  // too, keep the distance order.
+  const auto radialTrend = [&](const std::vector<std::size_t>& seq) {
+    double t = 0.;
+    for (std::size_t k = 1; k < seq.size(); ++k) {
+      t += r_val[seq[k - 1]] - r_val[seq[k]];
+    }
+    return t;
+  };
+  const std::vector<std::size_t>* chosen = nullptr;
+  if (sPos != sNeg) {
+    chosen = (sNeg > sPos) ? &seqNeg : &seqPos;
+  } else {
+    const double tPos = radialTrend(seqPos), tNeg = radialTrend(seqNeg);
+    if (tPos != tNeg) {
+      chosen = (tNeg > tPos) ? &seqNeg : &seqPos;
+    }
+  }
+  if (chosen == nullptr) {
+    return; // ambiguous: keep the distance order
+  }
+
+  // Accept the rebuilt order only if it behaves like a clean energy-losing spiral: nearly every
+  // step advances smoothly in angle and the radius does not grow. Impure candidates (merged
+  // tracks) fail this test and keep the distance order, which is safer for them.
+  {
+    std::size_t smooth = 0, shrink = 0, steps = 0;
+    for (std::size_t k = 1; k < chosen->size(); ++k) {
+      const std::size_t i = (*chosen)[k - 1], j = (*chosen)[k];
+      const double dpsi = wrap(phi_val[j] - phi_val[i]);
+      const double dr = r_val[j] - r_val[i];
+      ++steps;
+      if (std::abs(dpsi) < kTwoPi / 4.) {
+        ++smooth;
+      }
+      if (dr <= 1.0) {
+        ++shrink;
+      }
+    }
+    if (steps == 0 || smooth * 100 < 90 * steps || shrink * 100 < 75 * steps) {
+      return;
+    }
+  }
+  const std::vector<std::size_t>& seq = *chosen;
+
+  // Rewrite the track in trajectory order.
+  std::vector<edm4hep::TrackerHit> ordered;
+  ordered.reserve(N);
+  for (const std::size_t idx : seq) {
+    ordered.push_back(hits[idx]);
+  }
+  m_edm4hepTrack = edm4hep::MutableTrack();
+  bool first = true;
+  for (const auto& hit : ordered) {
+    m_edm4hepTrack.addToTrackerHits(hit);
+    auto pos = hit.getPosition();
+    if (first) {
+      m_firstHitReferencePoint = TVector3(pos.x * dd4hep::mm, pos.y * dd4hep::mm, pos.z * dd4hep::mm);
+      first = false;
+    }
+    m_lastHitReferencePoint = TVector3(pos.x * dd4hep::mm, pos.y * dd4hep::mm, pos.z * dd4hep::mm);
+  }
+}
+
+/**
  * @brief Initialize the GenfitTrack object with configurable initialization strategies.
  *
  * This method initializes the internal state of the `GenfitTrack` object by defining:
@@ -263,7 +503,10 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
 
   // Looping tracks are seeded and fitted with the hits of the first arc only: the looper
   // identification (pT estimate of the xy circle fit vs LooperPTThreshold) is made here, once,
-  // and the resulting selection feeds every fit attempt of the track.
+  // and the resulting selection feeds every fit attempt of the track. Before any selection,
+  // loopers get their true trajectory order back: the distance-from-anchor sort of OrderHits
+  // is only valid up to the first turning point.
+  OrderLoopersByTrajectory(LooperPTThreshold);
   if (m_arcMode == 1) {
     // Recovery attempt: the z-based arc identification (pre-z-phi) forced regardless of the
     // looper gate.

@@ -448,9 +448,9 @@ struct GenfitTrackFitter final
                 << " beta steps failed, running the full attempt chain." << endmsg;
       }
 
-      int isSuccess = tryFit(0, false, 0, 0., false, false);
+      int isSuccess = tryFit(m_primaryArcMode, false, 0, 0., false, false);
 
-      if (!isSuccess) {
+      if (!isSuccess && m_fallbackFirstArcZ) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying with the z-based first-arc selection."
                 << endmsg;
         isSuccess = tryFit(1, false, 0, 0., false, false);
@@ -466,12 +466,12 @@ struct GenfitTrackFitter final
         isSuccess = tryFit(1, false, 0, 0., false, true);
       }
 
-      if (!isSuccess) {
+      if (!isSuccess && m_fallbackThinned) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying with a thinned hit set." << endmsg;
         isSuccess = tryFit(1, false, 50, 0., false, true);
       }
 
-      if (!isSuccess) {
+      if (!isSuccess && m_fallbackSeedScan) {
         for (double seedP : {0.2, 0.7, 2.0}) {
           debug() << "Track " << num_tracks_event << ": fit failed, trying with a " << seedP << " GeV/c momentum seed."
                   << endmsg;
@@ -482,18 +482,18 @@ struct GenfitTrackFitter final
         }
       }
 
-      if (!isSuccess) {
+      if (!isSuccess && m_fallbackNoMaterial) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying without material effects." << endmsg;
         isSuccess = tryFit(1, false, 0, 0., true, true);
       }
 
-      if (!isSuccess) {
+      if (!isSuccess && m_fallbackNoMaterial) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying a thinned set without material effects."
                 << endmsg;
         isSuccess = tryFit(1, false, 50, 0., true, true);
       }
 
-      if (!isSuccess) {
+      if (!isSuccess && m_fallbackPhiChain) {
         debug() << "Track " << num_tracks_event
                 << ": fit failed, trying with the z-phi first-arc selection (last resort)." << endmsg;
         isSuccess = tryFit(2, false, 0, 0., false, false);
@@ -700,6 +700,23 @@ private:
       "If true, tracks whose fit fails with the other hit sets are retried on the inliers of a robust (RANSAC) "
       "circle fit, ordered along the dominant circle: this isolates one turn of one particle in impure (merged) "
       "tracks and gives the fitter a proper hit order."};
+
+  Gaudi::Property<int> m_primaryArcMode{
+      this, "PrimaryArcMode", 0,
+      "Hit selection of the primary fit attempt: 0 = automatic (z-based first arc for loopers, all the hits "
+      "otherwise), 2 = the z-phi_local chain for all the tracks."};
+
+  Gaudi::Property<bool> m_fallbackFirstArcZ{
+      this, "FallbackFirstArcZ", true,
+      "Retry failed fits with the forced z-based first-arc selection."};
+  Gaudi::Property<bool> m_fallbackThinned{
+      this, "FallbackThinned", true, "Retry failed fits on a thinned hit set."};
+  Gaudi::Property<bool> m_fallbackSeedScan{
+      this, "FallbackSeedScan", true, "Retry failed fits with the momentum-seed scan at the looper scale."};
+  Gaudi::Property<bool> m_fallbackNoMaterial{
+      this, "FallbackNoMaterial", true, "Retry failed fits without material effects (plain and thinned)."};
+  Gaudi::Property<bool> m_fallbackPhiChain{
+      this, "FallbackPhiChain", true, "Final rescue with the z-phi_local chain first-arc selection."};
 
   Gaudi::Property<bool> m_runCalorimeterExtrapolation{
       this, "RunCalorimeterExtrapolation", true,

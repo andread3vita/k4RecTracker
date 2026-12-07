@@ -178,6 +178,10 @@ private:
 
   void CheckInitialization();
   void OrderHits(const edm4hep::Track& track, bool skipTrackOrdering);
+  //! Rebuild the trajectory order of a looping track (turns by radius, phi within a turn).
+  //! The distance-from-anchor order of OrderHits only holds up to the first turning point.
+  void OrderLoopersByTrajectory(double pTThresholdGeV);
+  bool m_looperOrderDone = false;
   void SelectFirstArcHits();
   //! z-based first-arc selection (pre-z-phi): alternative arc identification used as a
   //! recovery attempt when the main fit fails. See SelectFirstArcHits for the z-phi version.
