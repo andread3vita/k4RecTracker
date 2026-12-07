@@ -116,9 +116,21 @@ public:
   edm4hep::MutableTrack& GetTrack_edm4hep() { return m_edm4hepTrack; }
   edm4hep::MutableTrack& GetTrackWithFit_edm4hep() { return m_trackWithFit; }
 
+  // std::chrono phase bookkeeping of Fit(): wall time spent in the fitter core
+  // (DAF/Kalman processing) and in the fitted-state/TrackState extraction.
+  double FitCoreSeconds() const { return m_fitCoreSeconds; }
+  double StateExtractionSeconds() const { return m_stateExtractionSeconds; }
+
   int GetCharge() { return m_chargeHypothesis; }
 
   void SetVPPosition(TVector3 referencePoint) { m_vpReferencePoint = referencePoint; }
+
+  // First-arc selection mode for one fit attempt:
+  //   0 = automatic (z-based arc for loopers, all hits otherwise)
+  //   1 = force the z-based arc identification
+  //   2 = force the z-phi chain identification
+  //   3 = all the hits (no arc identification; the campaign-era behavior)
+  void SetArcMode(int mode) { m_arcMode = mode; }
 
   // Per-track cache for the expensive, geometry-only products of initialization (first-arc
   // analysis, seed parameters) and for the GENFIT measurement masters. One cache is created
@@ -166,7 +178,10 @@ private:
 
   void CheckInitialization();
   void OrderHits(const edm4hep::Track& track, bool skipTrackOrdering);
-  void SelectFirstArcHits(double pTThresholdGeV);
+  void SelectFirstArcHits();
+  //! z-based first-arc selection (pre-z-phi): alternative arc identification used as a
+  //! recovery attempt when the main fit fails. See SelectFirstArcHits for the z-phi version.
+  void SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double RadiusForDisplacedTracking);
 
   // First arc for identified loopers from phi_local only (works at theta ~ 90 deg where the z
   // ordering degenerates). phi = angle around the fitted circle center, radial = distance from
@@ -188,6 +203,7 @@ private:
 
   int m_signedParticleHypothesis = 211;
   int m_chargeHypothesis = 1;
+  int m_arcMode = 0;
 
   TVector3 m_posInit = TVector3(0., 0., 0.);
   TVector3 m_momInit = TVector3(0., 0., 0.);
@@ -216,6 +232,10 @@ private:
     int32_t hitIndex = 0; // index of that digi hit in the fitted track's hit list
   };
   std::vector<PendingFittedHit> m_pendingFittedHits;
+
+  // std::chrono phase bookkeeping of Fit() [s], see FitCoreSeconds/StateExtractionSeconds.
+  double m_fitCoreSeconds = 0.;
+  double m_stateExtractionSeconds = 0.;
 
   TVector3 m_vpReferencePoint{0., 0., 0.};
   TVector3 m_firstHitReferencePoint{0., 0., 0.};

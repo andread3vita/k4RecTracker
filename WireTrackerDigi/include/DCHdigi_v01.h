@@ -35,6 +35,8 @@
 #define DCHDIGI_V01_H
 
 // Gaudi Transformer baseclass headers
+#include <fstream>
+
 #include "Gaudi/Property.h"
 #include "k4FWCore/Transformer.h"
 

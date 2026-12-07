@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -113,6 +114,7 @@ struct GenfitTrackFitter final
                          }) {}
 
   StatusCode initialize() {
+    const auto tInitStart = std::chrono::steady_clock::now();
 
     // Initialize printout level for debug information
     m_printoutLevel = msgLevel();
@@ -302,6 +304,10 @@ struct GenfitTrackFitter final
       }
     }
 
+    const auto tInitEnd = std::chrono::steady_clock::now();
+    info() << "TIMING fitter initialize: "
+           << std::chrono::duration<double>(tInitEnd - tInitStart).count() << " s" << endmsg;
+
     return StatusCode::SUCCESS;
   }
 
@@ -314,11 +320,39 @@ struct GenfitTrackFitter final
   // for any thread that is not the one that initialized the geometry
   bool isReEntrant() const override { return false; }
 
+  // per-event phase timings [s], accumulated across the tracks of one event
+  mutable double m_tInitTracks = 0.;
+  mutable double m_tFit = 0.;
+  mutable double m_tTrackStates = 0.;
+  mutable double m_tSave = 0.;
+
+  /// RAII stopwatch adding its span to a phase accumulator on destruction
+  /// (also on early return, of which FitTrack has several).
+  struct PhaseTimer {
+    double& acc;
+    std::chrono::steady_clock::time_point t0;
+    bool stopped = false;
+    explicit PhaseTimer(double& a) : acc(a), t0(std::chrono::steady_clock::now()) {}
+    ~PhaseTimer() { stop(); }
+    void stop() {
+      if (!stopped) {
+        acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        stopped = true;
+      }
+    }
+    PhaseTimer(const PhaseTimer&) = delete;
+    PhaseTimer& operator=(const PhaseTimer&) = delete;
+  };
+
   std::tuple<edm4hep::TrackCollection, edm4hep::TrackCollection, edm4hep::TrackerHitPlaneCollection>
   operator()(const edm4hep::TrackCollection& tracks_input) const override {
 
     debug() << "Event number: " << event_counter++ << endmsg;
     num_tracks_event = 0;
+
+    // per-event phase timers (std::chrono; algorithm is non-reentrant, see isReEntrant)
+    const auto tOpStart = std::chrono::steady_clock::now();
+    m_tInitTracks = m_tFit = m_tTrackStates = m_tSave = 0.;
 
     // These collections store the output of the fit
     edm4hep::TrackCollection FittedTracks;
@@ -348,25 +382,50 @@ struct GenfitTrackFitter final
 
       num_processed_tracks += 1;
 
+      // Per-track phase timing: logs the phase deltas of this iteration (all fit attempts
+      // included) on scope exit, whichever way the iteration ends.
+      struct TrackTimer {
+        const GenfitTrackFitter& self;
+        int event, track;
+        std::size_t hits;
+        double i0, f0, s0, v0;
+        std::chrono::steady_clock::time_point t0;
+        TrackTimer(const GenfitTrackFitter& s, int ev, int tr, std::size_t h)
+            : self(s), event(ev), track(tr), hits(h), i0(s.m_tInitTracks), f0(s.m_tFit),
+              s0(s.m_tTrackStates), v0(s.m_tSave), t0(std::chrono::steady_clock::now()) {}
+        ~TrackTimer() {
+          const auto dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          self.info() << "TIMING fittertrack event: " << event << " track: " << track << " hits: " << hits
+                      << " init: " << self.m_tInitTracks - i0 << " fit: " << self.m_tFit - f0
+                      << " trackstates: " << self.m_tTrackStates - s0 << " save: " << self.m_tSave - v0
+                      << " total: " << dt << endmsg;
+        }
+      } trackTimer(*this, event_counter - 1, num_tracks_event, track.getTrackerHits().size());
+
       // Per-track cache and attempt ledger: both live only for this track's processing and
       // are never shared with other tracks or events, so the results cannot depend on the
       // order of tracks in the event or on the order of events.
       auto cache = std::make_shared<GenfitInterface::GenfitTrack::TrackFitCache>();
       std::vector<AttemptKey> attempted;
 
-      // Attempt chain: the automatic hit selection (all hits for non-loopers, first arc for
-      // loopers), then the recovery mode: the silicon-only fallback, a thinned hit set, a re-seed
-      // at the looper momentum scale on the thinned set, and finally a fit without material effects
-      auto tryFit = [&](bool siOnly, int thinTarget, double seedOverride, bool noMaterial, bool ransacInliers,
-                        int betaStepsOverride = -1) -> int {
+      // Attempt chain, restored to the campaign-era (k4RecTracker 54b78e0, the fitter behind the
+      // 9500-event reference validation) order and composition: the automatic hit selection
+      // (z-based first arc for loopers, all the hits otherwise), the forced z-based first arc,
+      // the silicon-only fallback, the dominant-circle inliers, a thinned hit set, the momentum
+      // seed scan at the looper scale, fits without material effects, and the z-phi first arc as
+      // last resort. The z-phi attempt runs last on purpose: it is the one selection that can
+      // converge to a wrong hit set where a later attempt would find the right one, so it must
+      // never block the chain - it only rescues tracks every other attempt has failed on.
+      auto tryFit = [&](int arcMode, bool siOnly, int thinTarget, double seedOverride, bool noMaterial,
+                        bool ransacInliers, int betaStepsOverride = -1) -> int {
         ransacInliers = ransacInliers && m_ransacFallback;
         std::optional<FittedResult> result;
         if (m_singleEvaluation) {
-          result = FitTrack(track, siOnly, ransacInliers, thinTarget, seedOverride, noMaterial,
+          result = FitTrack(track, arcMode, siOnly, ransacInliers, thinTarget, seedOverride, noMaterial,
                             m_particleHypothesis[0], cache, attempted, betaStepsOverride);
         } else {
-          result = FitBestHypothesis(track, siOnly, ransacInliers, thinTarget, seedOverride, noMaterial, cache,
-                                     attempted);
+          result = FitBestHypothesis(track, arcMode, siOnly, ransacInliers, thinTarget, seedOverride, noMaterial,
+                                     cache, attempted);
         }
         if (!result) {
           return 0;
@@ -382,39 +441,62 @@ struct GenfitTrackFitter final
       // never suppressed by it). A track that needs more annealing steps is therefore never
       // lost: the probe can only make the chain longer, never shorter.
       if (m_probeSteps.value() > 0 && m_probeSteps.value() < m_Beta_steps.value()) {
-        if (tryFit(false, 0, 0., false, false, m_probeSteps.value())) {
+        if (tryFit(0, false, 0, 0., false, false, m_probeSteps.value())) {
           continue;  // cheap fit accepted for this track
         }
         debug() << "Track " << num_tracks_event << ": probe with " << m_probeSteps.value()
                 << " beta steps failed, running the full attempt chain." << endmsg;
       }
 
-      int isSuccess = tryFit(false, 0, 0., false, false);
+      int isSuccess = tryFit(0, false, 0, 0., false, false);
+
+      if (!isSuccess) {
+        debug() << "Track " << num_tracks_event << ": fit failed, trying with the z-based first-arc selection."
+                << endmsg;
+        isSuccess = tryFit(1, false, 0, 0., false, false);
+      }
 
       if (!isSuccess && m_siOnlyFallback) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying with the silicon hits only." << endmsg;
-        isSuccess = tryFit(true, 0, 0., false, false);
+        isSuccess = tryFit(0, true, 0, 0., false, false);
       }
 
       if (!isSuccess && m_ransacFallback) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying with the dominant-circle inliers." << endmsg;
-        isSuccess = tryFit(false, 0, 0., false, true);
+        isSuccess = tryFit(1, false, 0, 0., false, true);
       }
 
       if (!isSuccess) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying with a thinned hit set." << endmsg;
-        isSuccess = tryFit(false, 50, 0., false, true);
+        isSuccess = tryFit(1, false, 50, 0., false, true);
       }
 
       if (!isSuccess) {
-        debug() << "Track " << num_tracks_event << ": fit failed, trying with a " << m_looperPTThreshold.value()
-                << " GeV/c momentum seed." << endmsg;
-        isSuccess = tryFit(false, 50, m_looperPTThreshold.value(), false, true);
+        for (double seedP : {0.2, 0.7, 2.0}) {
+          debug() << "Track " << num_tracks_event << ": fit failed, trying with a " << seedP << " GeV/c momentum seed."
+                  << endmsg;
+          isSuccess = tryFit(1, false, 50, seedP, false, true);
+          if (isSuccess) {
+            break;
+          }
+        }
       }
 
       if (!isSuccess) {
         debug() << "Track " << num_tracks_event << ": fit failed, trying without material effects." << endmsg;
-        isSuccess = tryFit(false, 0, 0., true, true);
+        isSuccess = tryFit(1, false, 0, 0., true, true);
+      }
+
+      if (!isSuccess) {
+        debug() << "Track " << num_tracks_event << ": fit failed, trying a thinned set without material effects."
+                << endmsg;
+        isSuccess = tryFit(1, false, 50, 0., true, true);
+      }
+
+      if (!isSuccess) {
+        debug() << "Track " << num_tracks_event
+                << ": fit failed, trying with the z-phi first-arc selection (last resort)." << endmsg;
+        isSuccess = tryFit(2, false, 0, 0., false, false);
       }
 
       if (!isSuccess) {
@@ -422,6 +504,12 @@ struct GenfitTrackFitter final
         debug() << "Track " << num_tracks_event << ": fit failed for all attempts, skipping track." << endmsg;
       }
     }
+
+    const auto tOpEnd = std::chrono::steady_clock::now();
+    info() << "TIMING fitter event: " << (event_counter - 1) << " tracks: " << tracks_input.size()
+           << " init: " << m_tInitTracks << " fit: " << m_tFit << " trackstates: " << m_tTrackStates
+           << " save: " << m_tSave
+           << " total: " << std::chrono::duration<double>(tOpEnd - tOpStart).count() << endmsg;
 
     return std::make_tuple(std::move(FittedTracks), std::move(FittedTracksWithFilteredHits), std::move(FittedHits));
   }
@@ -673,14 +761,18 @@ private:
    *         duplicated, or the fit fails or throws.
    */
   std::optional<FittedResult>
-  FitTrack(const edm4hep::Track& track, bool SiOnly, bool RansacInliers, int ThinTarget,
+  FitTrack(const edm4hep::Track& track, int ArcMode, bool SiOnly, bool RansacInliers, int ThinTarget,
            double SeedMomentumOverride, bool NoMaterial, int particleHypothesis,
            const std::shared_ptr<GenfitInterface::GenfitTrack::TrackFitCache>& cache,
            std::vector<AttemptKey>& attempted, int BetaStepsOverride = -1) const {
 
+    // One full fit attempt with one hit selection (see GenfitTrack::SetArcMode).
+    auto runOne = [&](int arcMode) -> std::optional<FittedResult> {
+    PhaseTimer phaseInit(m_tInitTracks);
     auto track_interface = std::make_unique<GenfitInterface::GenfitTrack>(track, m_skipTrackOrdering, m_wire_info,
-                                                                         m_dc_decoder, m_genfitField.get());
+                                                                          m_dc_decoder, m_genfitField.get());
     track_interface->SetTrackCache(cache);
+    track_interface->SetArcMode(arcMode);
 
     TVector3 Init_position(m_init_position.value()[0] * dd4hep::mm, m_init_position.value()[1] * dd4hep::mm,
                            m_init_position.value()[2] * dd4hep::mm);
@@ -738,11 +830,13 @@ private:
     int debug_track = showDebugOutput ? 1 : 0;
 
     track_interface->CreateGenFitTrack(particleHypothesis, debug_track);
+    phaseInit.stop();
 
     FittedResult result;
     result.interface = std::move(track_interface);
 
     bool isFit = false;
+    const auto tFitWallStart = std::chrono::steady_clock::now();
     try {
       isFit = result.interface->Fit(m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final,
                                     BetaStepsOverride > 0 ? BetaStepsOverride : m_Beta_steps.value(),
@@ -751,6 +845,11 @@ private:
       debug() << "Track fit threw for track " << num_tracks_event << ": " << e.what() << endmsg;
       return std::nullopt;
     }
+    // split the Fit() wall time: fitted-state/TrackState extraction is timed inside
+    // GenfitTrack::Fit(); the remainder (DAF/Kalman core + setup) counts as "fit".
+    const double fitWall = std::chrono::duration<double>(std::chrono::steady_clock::now() - tFitWallStart).count();
+    m_tTrackStates += result.interface->StateExtractionSeconds();
+    m_tFit += fitWall - result.interface->StateExtractionSeconds();
 
     if (!isFit) {
       debug() << "Track fit FAILED for track " << num_tracks_event << endmsg;
@@ -760,6 +859,7 @@ private:
     // Acceptance criterion shared by all fit modes: a converged fit with a non-positive chi2
     // or ndf carries no fit-quality information and is not reported (it falls through to the
     // fallback attempts of the chain instead).
+    PhaseTimer phaseStatesCheck(m_tTrackStates);
     const auto& fitted_track = result.interface->GetTrack_edm4hep();
     if (fitted_track.getChi2() <= 0 || fitted_track.getNdf() <= 0) {
       debug() << "Track fit produced invalid chi2/ndf for track " << num_tracks_event << endmsg;
@@ -767,6 +867,9 @@ private:
     }
 
     return result;
+    };
+
+    return runOne(ArcMode);
   }
 
   /**
@@ -785,6 +888,7 @@ private:
     auto& edm4hep_track = track_interface.GetTrack_edm4hep();
     const bool showDebugOutput = m_printoutLevel == uint(MSG::DEBUG) || m_printoutLevel == uint(MSG::VERBOSE);
 
+    PhaseTimer phaseStates(m_tTrackStates);
     double Bz = 0.;
     for (auto ts : edm4hep_track.getTrackStates()) {
       if (ts.location == edm4hep::TrackState::AtLastHit) {
@@ -825,6 +929,8 @@ private:
     }
 
     FittedTracks.push_back(edm4hep_track);
+    phaseStates.stop();
+    PhaseTimer phaseSave(m_tSave);
 
     if (m_filterTrackHits) {
 
@@ -833,6 +939,8 @@ private:
       // collections). Only the winning configuration reaches this point, so the output
       // receives exactly the hits of the fit being reported.
       track_interface.CreateFilteredHits(FittedHits);
+      phaseSave.stop();
+      PhaseTimer phaseStates2(m_tTrackStates);
 
       auto edm4hep_track_with_fit = track_interface.GetTrackWithFit_edm4hep();
 
@@ -853,6 +961,9 @@ private:
           }
         }
       }
+      phaseStates2.stop();
+
+      PhaseTimer phaseSave2(m_tSave);
       FittedTracksWithFilteredHits.push_back(edm4hep_track_with_fit);
     }
   }
@@ -870,7 +981,7 @@ private:
    *         produced a valid fit.
    */
   std::optional<FittedResult>
-  FitBestHypothesis(const edm4hep::Track& track, bool SiOnly, bool RansacInliers, int ThinTarget,
+  FitBestHypothesis(const edm4hep::Track& track, int ArcMode, bool SiOnly, bool RansacInliers, int ThinTarget,
                     double SeedMomentumOverride, bool NoMaterial,
                     const std::shared_ptr<GenfitInterface::GenfitTrack::TrackFitCache>& cache,
                     std::vector<AttemptKey>& attempted) const {
@@ -880,7 +991,8 @@ private:
 
     for (int pdgCode : m_particleHypothesis) {
 
-      auto result = FitTrack(track, SiOnly, RansacInliers, ThinTarget, SeedMomentumOverride, NoMaterial, pdgCode, cache,
+      auto result = FitTrack(track, ArcMode, SiOnly, RansacInliers, ThinTarget, SeedMomentumOverride, NoMaterial,
+                             pdgCode, cache,
                              attempted);
 
       if (!result) {

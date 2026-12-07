@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numeric>
 
@@ -263,7 +264,23 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
   // Looping tracks are seeded and fitted with the hits of the first arc only: the looper
   // identification (pT estimate of the xy circle fit vs LooperPTThreshold) is made here, once,
   // and the resulting selection feeds every fit attempt of the track.
-  SelectFirstArcHits(LooperPTThreshold);
+  if (m_arcMode == 1) {
+    // Recovery attempt: the z-based arc identification (pre-z-phi) forced regardless of the
+    // looper gate.
+    SelectFirstArcHitsZ(true, LooperPTThreshold, RadiusForDisplacedTracking);
+  } else if (m_arcMode == 2) {
+    // Recovery attempt: the z-phi chain identification forced regardless of the looper gate.
+    SelectFirstArcHits();
+  } else if (m_arcMode == 3) {
+    // Recovery attempt: all the hits, no arc identification (the campaign-era behavior).
+    const auto allHits = m_edm4hepTrack.getTrackerHits();
+    m_fitHits.resize(allHits.size());
+    std::iota(m_fitHits.begin(), m_fitHits.end(), std::size_t{0});
+  } else {
+    // Primary selection: the z-based first-arc identification for loopers (the campaign
+    // behavior), all the hits for non-loopers.
+    SelectFirstArcHitsZ(false, LooperPTThreshold, RadiusForDisplacedTracking);
+  }
 
   // =========================
   // Initialization strategies
@@ -437,16 +454,14 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
  * The construction does not use z, so it works also at theta ~ 90 deg, where the z ordering
  * degenerates.
  *
- * The pT estimated from the fitted circle (pT = 0.3 * Bz * rho) selects which tracks can
- * loop at all: the first-arc hits are used only for pT < pTThresholdGeV. If the chain cannot
- * be identified (fewer than 3 hits) all the hits are kept.
+ * The chain runs regardless of the looper gate: this selection is a recovery attempt of the
+ * fitter's attempt chain (arc mode 2), used for tracks that failed with the primary
+ * selections. If the chain cannot be identified (fewer than 3 hits) all the hits are kept.
  *
  * m_edm4hepTrack keeps all its hits: only m_fitHits (the hits used for seeding and fitting)
  * is restricted to the first arc.
- *
- * @param pTThresholdGeV Transverse momentum threshold for the looper treatment [GeV/c].
  */
-void GenfitTrack::SelectFirstArcHits(double pTThresholdGeV) {
+void GenfitTrack::SelectFirstArcHits() {
 
   auto hits = m_edm4hepTrack.getTrackerHits();
   const std::size_t N = hits.size();
@@ -490,10 +505,6 @@ void GenfitTrack::SelectFirstArcHits(double pTThresholdGeV) {
     geo.valid = true;
   }
 
-  if (geo.pT_est >= pTThresholdGeV) {
-    return;
-  }
-
   // Anchor: the start of the trajectory, i.e. the hit closest to the reference point (the IP
   // for prompt tracks). phi_local and radius around the fitted circle center: the turns of a
   // spiraling track differ in radius by the energy loss per turn, so the radius separates the 
@@ -529,6 +540,207 @@ void GenfitTrack::SelectFirstArcHits(double pTThresholdGeV) {
   const auto arcLast = hits[m_fitHits.back()].getPosition();
   m_firstHitReferencePoint = TVector3(arcFirst.x * dd4hep::mm, arcFirst.y * dd4hep::mm, arcFirst.z * dd4hep::mm);
   m_lastHitReferencePoint = TVector3(arcLast.x * dd4hep::mm, arcLast.y * dd4hep::mm, arcLast.z * dd4hep::mm);
+}
+
+/**
+ * @brief z-based first-arc hit selection (the pre-z-phi arc identification).
+ *
+ * Used as a recovery attempt when the main fit fails: it is a genuinely different hit
+ * selection from the z-phi chain above and recovers part of the soft/looping tracks the
+ * z-phi arc misses (the z-phi chain is optimized for the theta ~ 90 deg degeneracy).
+ * Ported unchanged from the pre-z-phi implementation: the trajectory is ordered by the
+ * better of the natural order and the |z - z_vertex| order, phi_local is unwrapped along
+ * it, and the first arc is the sequence up to the first full turn (or the sawtooth restart).
+ * The geometry products are computed locally: this runs only on recovery attempts of hard
+ * tracks and must not share the cache of the z-phi selection.
+ */
+void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double RadiusForDisplacedTracking) {
+
+  auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hits.size();
+
+  // Default: seed and fit with all the hits
+  m_fitHits.resize(N);
+  std::iota(m_fitHits.begin(), m_fitHits.end(), std::size_t{0});
+
+  if (N < 3) {
+    return;
+  }
+
+  std::vector<Point2D_xy> points_xy;
+  points_xy.reserve(N);
+  std::vector<double> z_val;
+  z_val.reserve(N);
+  for (const auto& hit : hits) {
+    const auto pos = hit.getPosition();
+    points_xy.emplace_back(pos.x, pos.y);
+    z_val.push_back(pos.z);
+  }
+
+  struct ZArcGeometry {
+    double z_vertex = 0.;
+    double x0 = 0., y0 = 0., rho = 0.;
+    double pT_est = 0.;
+    double stepMin = 0.;
+    std::size_t wrap = 0;
+    std::vector<std::size_t> order;
+  } geo;
+
+  // (1) circle fit in the xy plane
+  FastCircleFit circle(points_xy);
+
+  // (2) start of the trajectory: the hit closest to the IP decides the particle class. If it
+  //     lies inside the vertex region (RadiusForDisplacedTracking), the particle comes from the
+  //     IP: z_vertex = 0 and the start is the hit closest to it (smallest |z|). If it lies
+  //     outside, the particle is produced away from the IP (e.g. in the drift chamber): it is
+  //     born with its maximum momentum and spirals inward, so the start of the trajectory is
+  //     the z end with the larger local radius of curvature (the outermost arc, i.e. the hit
+  //     closest to its own vertex); z_vertex is its z. The hits are then ordered by their
+  //     distance from the vertex along z (|z - z_vertex|), starting from the start of the
+  //     trajectory, which defines phi_local = 0. Tracks going to +z and tracks going to -z
+  //     are treated in the same way.
+  if (RadiusForDisplacedTracking > 0.) {
+    std::size_t closest = 0;
+    double dMin = std::numeric_limits<double>::max();
+    for (std::size_t i = 0; i < N; ++i) {
+      const double d = std::hypot(points_xy[i].x, points_xy[i].y, z_val[i]);
+      if (d < dMin) {
+        dMin = d;
+        closest = i;
+      }
+    }
+    const auto p = hits[closest].getPosition();
+    const TVector3 closestPos(p.x * dd4hep::mm, p.y * dd4hep::mm, p.z * dd4hep::mm);
+    if (closestPos.Mag() > RadiusForDisplacedTracking) {
+      std::vector<std::size_t> zSorted(N);
+      std::iota(zSorted.begin(), zSorted.end(), std::size_t{0});
+      std::ranges::stable_sort(zSorted, [&z_val](std::size_t i, std::size_t j) { return z_val[i] < z_val[j]; });
+
+      // Local radius of curvature at the two z ends, from the first/last hits along z
+      const std::size_t K = std::min<std::size_t>(5, N / 2);
+      double rhoLow = 0.;
+      double rhoHigh = 0.;
+      if (K >= 3) {
+        std::vector<Point2D_xy> ptsLow;
+        std::vector<Point2D_xy> ptsHigh;
+        ptsLow.reserve(K);
+        ptsHigh.reserve(K);
+        for (std::size_t k = 0; k < K; ++k) {
+          ptsLow.emplace_back(points_xy[zSorted[k]]);
+          ptsHigh.emplace_back(points_xy[zSorted[N - 1 - k]]);
+        }
+        rhoLow = FastCircleFit(ptsLow).rho();
+        rhoHigh = FastCircleFit(ptsHigh).rho();
+      }
+
+      geo.z_vertex = (rhoLow >= rhoHigh) ? z_val[zSorted[0]] : z_val[zSorted[N - 1]];
+    }
+  }
+
+  std::vector<std::size_t> zOrder(N);
+  std::iota(zOrder.begin(), zOrder.end(), std::size_t{0});
+  std::ranges::stable_sort(zOrder, [this, &z_val, &geo](std::size_t i, std::size_t j) {
+    return std::abs(z_val[i] - geo.z_vertex) < std::abs(z_val[j] - geo.z_vertex);
+  });
+
+  // Looper gate: pT [GeV/c] = 0.3 * Bz [T] * rho [m], with rho from the fitted circle
+  const auto refPos = hits[zOrder[0]].getPosition();
+  const double Bz =
+      m_fieldMap->getBz(TVector3(refPos.x * dd4hep::mm, refPos.y * dd4hep::mm, refPos.z * dd4hep::mm)) /
+      (dd4hep::tesla / dd4hep::kilogauss); // From kilogauss to Tesla
+  geo.pT_est = std::abs(0.3 * Bz * circle.rho()) / 1000.0; // 1000 is used to convert from m to mm
+
+  // (3) phi around the center of the fitted circle for every hit
+  constexpr double kTwoPi = 6.28318530717958647692;
+  geo.x0 = circle.x0();
+  geo.y0 = circle.y0();
+  geo.rho = circle.rho();
+
+  std::vector<double> phi_val(N);
+  for (std::size_t i = 0; i < N; ++i) {
+    phi_val[i] = std::atan2(points_xy[i].y - geo.y0, points_xy[i].x - geo.x0);
+  }
+
+  // (4) the hit sequence along the trajectory is the one where phi progresses continuously
+  //     (geometry validates the order): the natural hit order (path order when the input is
+  //     ordered) and the order by distance from the vertex along z are both tried, and the one
+  //     with the smaller mean |wrapToPi(dphi)| between consecutive hits is used. If neither is
+  //     continuous the first arc cannot be identified and all the hits are kept.
+  auto meanStep = [&phi_val](const std::vector<std::size_t>& seq) {
+    double sum = 0.;
+    for (std::size_t k = 1; k < seq.size(); ++k) {
+      double dphi = phi_val[seq[k]] - phi_val[seq[k - 1]];
+      dphi -= kTwoPi * std::round(dphi / kTwoPi); // wrap to (-pi, pi]
+      sum += std::abs(dphi);
+    }
+    return sum / (seq.size() - 1);
+  };
+
+  std::vector<std::size_t> natural(N);
+  std::iota(natural.begin(), natural.end(), std::size_t{0});
+  const double stepNatural = meanStep(natural);
+  const double stepZ = meanStep(zOrder);
+  const std::vector<std::size_t>& order = (stepNatural <= stepZ) ? natural : zOrder;
+
+  // phi_local along the sequence, oriented along the trajectory and zeroed at its start.
+  // The first arc is the first full turn: it ends at the first peak of the sawtooth, i.e. when
+  // the unwrapped angle has advanced by 2*pi (or when phi_local wraps and restarts near 0).
+  double psi = 0.;
+  std::size_t wrap = N;
+  double peak = 0.;
+  for (std::size_t k = 1; k < N; ++k) {
+    double dphi = phi_val[order[k]] - phi_val[order[k - 1]];
+    dphi -= kTwoPi * std::round(dphi / kTwoPi); // wrap to (-pi, pi]
+    psi += dphi;
+    if (std::abs(psi) >= kTwoPi) {
+      wrap = k;
+      break;
+    }
+    const double phiLocal = std::abs(psi) - kTwoPi * std::floor(std::abs(psi) / kTwoPi);
+    if (k > 1 && peak - phiLocal > 3.14159265358979323846 && phiLocal < 1.57079632679489661923) {
+      wrap = k; // sawtooth restart near 0 before a full turn is accumulated
+      break;
+    }
+    if (phiLocal > peak) {
+      peak = phiLocal;
+    }
+  }
+
+  geo.stepMin = std::min(stepNatural, stepZ);
+  geo.wrap = wrap;
+  geo.order.assign(order.begin(), order.end());
+
+  if (!force && geo.pT_est >= pTThresholdGeV) {
+    return;
+  }
+
+  if (geo.stepMin > 0.5) {
+    return; // no geometrically ordered sequence: the sawtooth would be meaningless
+  }
+
+  // The validated sequence is also the order used to seed and fit the track: GENFIT propagates
+  // from hit to hit along the point order, so a scrambled input order breaks the fit even when
+  // the arc identification is correct. All its hits are kept unless the first arc is cut below.
+  m_fitHits.assign(geo.order.begin(), geo.order.end());
+  const auto seqFirst = hits[m_fitHits.front()].getPosition();
+  const auto seqLast = hits[m_fitHits.back()].getPosition();
+  m_firstHitReferencePoint = TVector3(seqFirst.x * dd4hep::mm, seqFirst.y * dd4hep::mm, seqFirst.z * dd4hep::mm);
+  m_lastHitReferencePoint = TVector3(seqLast.x * dd4hep::mm, seqLast.y * dd4hep::mm, seqLast.z * dd4hep::mm);
+
+  if (geo.wrap == N) {
+    return; // no wrap of phi_local: single arc, fit all the hits
+  }
+  if (geo.wrap < 3) {
+    return; // fewer than 3 hits before the wrap: the first arc cannot be fitted on its own
+  }
+
+  // (5) keep the hits before the first peak
+  m_fitHits.assign(geo.order.begin(), geo.order.begin() + geo.wrap);
+
+  const auto firstPos = hits[m_fitHits.front()].getPosition();
+  const auto lastPos = hits[m_fitHits.back()].getPosition();
+  m_firstHitReferencePoint = TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
+  m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
 }
 
 namespace {
@@ -911,7 +1123,7 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  * The method estimates a first approximation of the particle trajectory
  * starting from a collection of tracker hits. It reconstructs the transverse
  * motion via a circular fit in the XY plane and the longitudinal motion
- * via a linear fit in the (z, phi_local) plane.
+ * via a linear fit in the R–Z plane.
  *
  * The procedure is as follows:
  *
@@ -930,17 +1142,16 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  *       from the tangent direction.
  *
  * - Reconstructs the longitudinal momentum (pZ):
- *     - Computes phi_local, the unwrapped angle around the fitted circle
- *       center along the hit order.
- *     - Performs a linear regression in the (z, phi_local) plane:
- *           z = b + a * phi_local
- *       (z is linear in phi_local for a helix).
- *     - Computes pZ from the exact helix relation
- *           dz/dphi = rho * pz / p.
- *     - Handles degenerate cases by setting pZ = 0.
+ *     - Converts each hit into (R, z), where R is the radial distance
+ *       from the reference point.
+ *     - Performs a linear regression:
+ *           z = a * R + b
+ *     - Computes:
+ *           pZ = a * pT
+ *     - Handles degenerate cases (small denominator) by setting pZ = 0.
  *
  * - Determines the z-coordinate at the PCA:
- *     - Evaluates the fitted z(phi_local) line at the PCA angle.
+ *     - Uses the intercept b from the linear fit.
  *
  * - Estimates the particle charge:
  *     - Computes the curvature direction from the circle center.
@@ -991,11 +1202,11 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParametersUncached(
     throw std::runtime_error("Not enough hits to compute initial parameters");
   }
 
-  // XY projection + z values (the z fit is done in the (z, phi_local) plane below)
+  // XY + RZ projection
   std::vector<Point2D_xy> points_xy;
-  std::vector<double> z_val;
   points_xy.reserve(N);
-  z_val.reserve(N);
+
+  double sumR = 0.0, sumZ = 0.0, sumRZ = 0.0, sumR2 = 0.0;
 
   for (const std::size_t idx : m_fitHits) {
 
@@ -1003,7 +1214,17 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParametersUncached(
 
     // XY for circle fit
     points_xy.emplace_back(p.x, p.y);
-    z_val.push_back(p.z);
+
+    // RZ for linear fit
+    const double dx = p.x - referencePoint_xy.x;
+    const double dy = p.y - referencePoint_xy.y;
+    const double R = std::sqrt(dx * dx + dy * dy);
+    const double Z = p.z;
+
+    sumR += R;
+    sumZ += Z;
+    sumRZ += R * Z;
+    sumR2 += R * R;
   }
 
   // Circle fit (XY)
@@ -1016,55 +1237,23 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParametersUncached(
   double init_pT = std::abs(rho * 0.3 * Bz) / 1000.0; // 1000 is used to convert from m to mm
   TVector3 init_mom(tangent_xy.x * init_pT, tangent_xy.y * init_pT, 0.0);
 
-  // Z fit in the (z, phi_local): for a helix z is linear in the
-  // unwrapped angle around the fitted circle center, z = z0 + (dz/dphi) * phi_local, so the
-  // slope and intercept give z at the PCA and the longitudinal momentum.
-  constexpr double kTwoPi = 6.28318530717958647692;
-  const double x0c = circle.x0();
-  const double y0c = circle.y0();
-  std::vector<double> phi_val(N);
-  for (std::size_t i = 0; i < N; ++i) {
-    phi_val[i] = std::atan2(points_xy[i].y - y0c, points_xy[i].x - x0c);
-    if (i > 0) {
-      double dphi = phi_val[i] - phi_val[i - 1];
-      dphi -= kTwoPi * std::round(dphi / kTwoPi); // wrap to (-pi, pi]
-      phi_val[i] = phi_val[i - 1] + dphi;
-    }
-  }
+  //  Z fit (linear R-Z)
+  double denominator = N * sumR2 - sumR * sumR;
 
-  double sumP = 0., sumZ = 0., sumPP = 0., sumPZ = 0.;
-  for (std::size_t i = 0; i < N; ++i) {
-    sumP += phi_val[i];
-    sumZ += z_val[i];
-    sumPP += phi_val[i] * phi_val[i];
-    sumPZ += phi_val[i] * z_val[i];
-  }
+  double a = 0.0;
+  double b = 0.0;
 
-  double slope = 0.0; // dz/dphi_local [mm/rad]
-  double intercept = sumZ / N;
-  const double denominator = N * sumPP - sumP * sumP;
-  if (std::abs(denominator) > 1e-12 * (N * sumPP)) {
-    slope = (N * sumPZ - sumP * sumZ) / denominator;
-    intercept = (sumZ - slope * sumP) / N;
-  }
-
-  // z at the PCA: evaluate the fitted line at the PCA angle, mapped into the unwrapped frame
-  double phi_pca = std::atan2(closestPoint.y - y0c, closestPoint.x - x0c);
-  const double phi_mid = 0.5 * (phi_val.front() + phi_val.back());
-  phi_pca += kTwoPi * std::round((phi_mid - phi_pca) / kTwoPi);
-  double z_PCA = intercept + slope * phi_pca;
-
-  // Exact helix relation, with the sense of travel along the hit order:
-  // dz/dphi = sense * rho * pz / p  ->  pz = sense * slope * pT / sqrt(rho^2 - slope^2)
-  const double radX = closestPoint.x - x0c;
-  const double radY = closestPoint.y - y0c;
-  const double sense = (tangent_xy.x * (-radY) + tangent_xy.y * radX >= 0.) ? 1. : -1.;
-  const double transverse2 = rho * rho - slope * slope;
-  if (transverse2 > 0.) {
-    init_mom.SetZ(sense * slope * init_pT / std::sqrt(transverse2));
+  if (std::abs(denominator) > 1e-12 * (N * sumR2)) {
+    a = (N * sumRZ - sumR * sumZ) / denominator;
+    b = (sumZ - a * sumR) / N;
   } else {
-    init_mom.SetZ(0.); // degenerate fit (|dz/dphi| >= rho): no longitudinal seed
+    a = 0.0;
+    b = sumZ / N;
   }
+
+  double z_PCA = b;
+
+  init_mom.SetZ(a * init_pT);
 
   // Charge
   TVector3 pos(closestPoint.x, closestPoint.y, z_PCA);
@@ -1336,7 +1525,9 @@ bool GenfitTrack::Fit(std::string FitterType = "DAF", int debug_lvl = 0, std::op
 
   try {
 
+    const auto tFitCoreStart = std::chrono::steady_clock::now();
     genfitFitter->processTrackWithRep(&genfitTrack, trackRep);
+    m_fitCoreSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tFitCoreStart).count();
 
   } catch (const std::exception& e) {
 
@@ -1351,6 +1542,13 @@ bool GenfitTrack::Fit(std::string FitterType = "DAF", int debug_lvl = 0, std::op
 
     return false;
   }
+
+  const auto tStateStart = std::chrono::steady_clock::now();
+  struct StateTimerGuard {
+    double& acc;
+    std::chrono::steady_clock::time_point t0;
+    ~StateTimerGuard() { acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+  } stateTimerGuard{m_stateExtractionSeconds, tStateStart};
 
   if (genfitFitter->isTrackFitted(&genfitTrack, trackRep)) {
 
