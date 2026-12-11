@@ -99,7 +99,7 @@ private:
       weight[i] = 1.0f / (r2);
     }
 
-    double totalWeight = std::accumulate(weight.begin(), weight.end(), 0.0f);
+    double totalWeight = std::accumulate(weight.begin(), weight.end(), 0.0);
     double invTotWeight = 1.0f / totalWeight;
 
     // Weighted mean in (x, y, z)

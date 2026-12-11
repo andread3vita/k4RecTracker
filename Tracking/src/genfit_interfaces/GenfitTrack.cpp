@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <numbers>
 
 #include "GenfitTrack.h"
 
@@ -156,7 +157,10 @@ void GenfitTrack::OrderHits(const edm4hep::Track& track, bool skipTrackOrdering)
  * around that center. The rotation sense is chosen by the spiral signature: the correct sense
  * makes the radius decrease along the sequence (energy loss), with the z advance following the
  * angle advance. Non-loopers keep the distance order, and so do ambiguous cases (a tie between
- * the two senses).
+ * the two senses). Runs once per track (the order is shared by all the fit attempts).
+ *
+ * @param pTThresholdGeV looper pT threshold [GeV/c]: only tracks with a pT estimate below it are
+ *        reordered.
  */
 void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
 
@@ -181,7 +185,7 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
     z_val.push_back(pos.z);
   }
 
-  FastCircleFit circle(points_xy);
+  const FastCircleFit& circle = *m_circle;
   const double rho = circle.rho();
   if (!std::isfinite(rho) || rho <= 0.) {
     return;
@@ -195,7 +199,6 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
     return; // not a looper: the distance order stands
   }
 
-  constexpr double kTwoPi = 6.28318530717958647692;
   const double x0 = circle.x0();
   const double y0 = circle.y0();
   std::vector<double> phi_val(N), r_val(N);
@@ -232,7 +235,7 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
     }
   }
 
-  auto wrap = [&kTwoPi](double a) { return a - kTwoPi * std::round(a / kTwoPi); };
+  auto wrap = [](double a) { return a - 2. * std::numbers::pi * std::round(a / (2. * std::numbers::pi)); };
 
   // One candidate sequence per rotation sense: turn by turn (outermost first), within one turn
   // by increasing angle in the given sense. The trajectory starts at the hit of the first turn
@@ -303,7 +306,7 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
       const double dpsi = wrap(phi_val[j] - phi_val[i]);
       const double dr = r_val[j] - r_val[i];
       const double dz = z_val[j] - z_val[i];
-      if (std::abs(dpsi) > kTwoPi / 4.) {
+      if (std::abs(dpsi) > std::numbers::pi / 2.) {
         s -= 2.; // jump: not consecutive along the trajectory
       }
       if (dr > 1.0) {
@@ -353,7 +356,7 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
       const double dpsi = wrap(phi_val[j] - phi_val[i]);
       const double dr = r_val[j] - r_val[i];
       ++steps;
-      if (std::abs(dpsi) < kTwoPi / 4.) {
+      if (std::abs(dpsi) < std::numbers::pi / 2.) {
         ++smooth;
       }
       if (dr <= 1.0) {
@@ -405,32 +408,40 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
  * ---
  * Initialization workflow:
  *
- * 1. Looper handling:
- *    - The tracker hits are preprocessed with `SelectFirstArcHits(LooperPTThreshold)`.
- *    - For looping tracks only the hits of the first arc of the loop (the hits before the first
- *      peak of the sawtooth in the (z, phi_local) plane) are used to seed and fit the track.
+ * 0. The configuration is recorded in the member variables: every attempt of Fit() replays this
+ *    initialization on a fresh instance, with its own hit selection (arc mode) and momentum seed.
+ *
+ * 1. Looper handling (selection of m_fitHits, the hits used to seed and fit the track):
+ *    - Loopers (pT estimate below `LooperPTThreshold`) are first put back in trajectory order
+ *      (`OrderLoopersByTrajectory`).
+ *    - The hits are then selected according to the arc mode of the attempt:
+ *        0 = primary selection: `SelectFirstArcHitsZ(false, ...)`, i.e. the z-based first arc
+ *            for loopers and all the hits otherwise;
+ *        1 = `SelectFirstArcHitsZ(true, ...)`, the z-based first arc regardless of pT;
+ *        2 = `SelectFirstArcHitsZPhiLocal()`, the z-phi chain first arc.
+ *    - m_edm4hepTrack keeps all its hits: only m_fitHits is restricted.
  *
  * 2. Definition of initial track parameters (controlled by InitializationType):
  *
- *    - InitializationType == 0 (default: geometric seed from hits):
- *        - Requires at least two tracker hits.
- *        - The initial position is set to the first hit.
- *        - The initial momentum direction is defined as the normalized vector
- *          from the first to the second hit.
+ *    - InitializationType == 0 (geometric seed from hits):
+ *        - Requires at least two fit hits.
+ *        - The initial position is set to the first fit hit.
+ *        - The initial momentum is the unit vector (1 GeV/c) from the first to the second
+ *          fit hit.
  *        - The charge hypothesis is estimated via `ComputeInitialParameters(Bz)`.
  *        - The covariance matrix is computed using `ComputeInitialCovarianceMatrix`.
  *
- *    - InitializationType == 1 (refined: parameter-based estimation):
+ *    - InitializationType == 1 (refined: parameter-based estimation; default of the fitter):
  *        - Uses `ComputeInitialParameters(Bz)` to obtain a more accurate estimate
  *          of position and momentum, typically exploiting multiple hits.
  *        - Optionally updates the reference point (`m_vpReferencePoint`):
  *            - if `UseFirstHitAsReference` is true, or
- *            - if displaced tracking is enabled and the first hit lies outside
+ *            - if displaced tracking is enabled and the first fit hit lies outside
  *              a sphere of radius `RadiusForDisplacedTracking`.
  *        - The covariance matrix is computed consistently with the estimated parameters.
  *
  *    - InitializationType == 2 (track state based):
- *        - Extracts initialization from an existing `edm4hep::TrackState`.
+ *        - Extracts initialization from an existing `edm4hep::TrackState` of the input track.
  *        - The reference point is taken from the track state.
  *        - The momentum is reconstructed from helix parameters:
  *            - transverse momentum is derived from curvature (`omega`) and Bz
@@ -446,6 +457,10 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
  *        - The charge hypothesis is still inferred via `ComputeInitialParameters(Bz)`.
  *        - The covariance matrix is computed accordingly.
  *
+ * 3. Optional momentum override (recovery attempts): if `MomentumSeedOverride` > 0 the seed
+ *    momentum magnitude is set to it, keeping the seeded direction, and the covariance is
+ *    recomputed consistently.
+ *
  * ---
  *
  * Error handling:
@@ -457,28 +472,30 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
  *
  * ---
  *
- * @param RadiusForDisplacedTracking If > 0, enables displaced tracking logic:
- *        tracks with first hit outside this radius may use a different reference point.
+ * @param RadiusForDisplacedTracking Radius [cm] of the prompt region. If > 0, enables displaced
+ *        tracking logic: tracks with the first fit hit outside this radius use it as reference
+ *        point (InitializationType == 1); also used by the z-based first-arc selection to tell
+ *        prompt from displaced loopers.
  * @param UseFirstHitAsReference If true, the first hit is always used as reference point.
  * @param InitializationType Strategy selector:
- *        0 = default (first two hits),
- *        1 = refined (computed parameters),
+ *        0 = first two hits,
+ *        1 = refined (computed parameters; default of the fitter),
  *        2 = track state (from edm4hep::TrackState),
  *        3 = custom (user-defined).
- * @param TrackStateLocation Required if InitializationType == 2:
- *        0 = edm4hep::TrackState::AtOther
- *        1 = edm4hep::TrackState::AtFirstHit
- *        2 = edm4hep::TrackState::AtLastHit
- *        3 = edm4hep::TrackState::AtCalorimeter
- * @param Init_position Custom initial position (required if InitializationType == 3).
- * @param Init_momentum Custom initial momentum (required if InitializationType == 3).
- * @param LooperPTThreshold Transverse momentum threshold [GeV/c] for the looper treatment: below it the first-arc
- * hits are selected whenever the sawtooth of phi_local shows a wrap.
- * @param sigma_d0        Optional standard deviation for d0 (used in covariance construction).
- * @param sigma_phi       Optional standard deviation for phi (used in covariance construction).
- * @param omega_factor    Optional factor for omega (used in covariance construction).
- * @param z0_factor       Optional factor for z0 (used in covariance construction).
- * @param sigma_tanLambda Optional standard deviation for tanLambda (used in covariance construction).
+ * @param TrackStateLocation Required if InitializationType == 2: the edm4hep::TrackState
+ *        location of the input track state to use (edm4hep::TrackState::AtOther = 0, AtIP = 1,
+ *        AtFirstHit = 2, AtLastHit = 3, AtCalorimeter = 4, AtVertex = 5).
+ * @param Init_position Custom initial position [cm] (required if InitializationType == 3).
+ * @param Init_momentum Custom initial momentum [GeV/c] (required if InitializationType == 3).
+ * @param LooperPTThreshold Transverse momentum threshold [GeV/c] for the looper treatment: below it the
+ *        trajectory order is rebuilt and the first-arc hits are selected (arc mode 0).
+ * @param MomentumSeedOverride If > 0, the seed momentum magnitude [GeV/c] is forced to this value
+ *        (used by the momentum-seed scan of the recovery chain of Fit()); 0 keeps the computed seed.
+ * @param sigma_d0        Standard deviation for d0 [mm] (used in covariance construction).
+ * @param sigma_phi       Standard deviation for phi [rad] (used in covariance construction).
+ * @param omega_factor    Relative uncertainty on omega: sigma_omega = omega_factor * |omega|.
+ * @param z0_factor       Relative uncertainty on z0: sigma_z0 = z0_factor * |z_seed - z_ref|.
+ * @param sigma_tanLambda Standard deviation for tanLambda (used in covariance construction).
  *
  *
  * @note The optional sigma parameters (sigma_d0, sigma_phi, omega_factor, z0_factor, sigma_tanLambda) are used to
@@ -503,15 +520,35 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
 
   // Record the configuration: every fit attempt of Fit() replays this initialization with
   // its own momentum seed override.
-  m_initConfig = {RadiusForDisplacedTracking, UseFirstHitAsReference, InitializationType, TrackStateLocation,
-                  Init_position,    Init_momentum,       LooperPTThreshold, sigma_d0,
-                  sigma_phi,        omega_factor,        z0_factor,         sigma_tanLambda};
+  m_radiusForDisplacedTracking = RadiusForDisplacedTracking;
+  m_useFirstHitAsReference = UseFirstHitAsReference;
+  m_initializationType = InitializationType;
+  m_trackStateLocation = TrackStateLocation;
+  m_initPosition = Init_position;
+  m_initMomentum = Init_momentum;
+  m_looperPTThreshold = LooperPTThreshold;
+  m_sigmaD0 = sigma_d0;
+  m_sigmaPhi = sigma_phi;
+  m_omegaFactor = omega_factor;
+  m_z0Factor = z0_factor;
+  m_sigmaTanLambda = sigma_tanLambda;
 
   // Looping tracks are seeded and fitted with the hits of the first arc only: the looper
   // identification (pT estimate of the xy circle fit vs LooperPTThreshold) is made here, once,
   // and the resulting selection feeds every fit attempt of the track. Before any selection,
   // loopers get their true trajectory order back: the distance-from-anchor sort of OrderHits
   // is only valid up to the first turning point.
+  // xy circle fit of all the hits, shared by the looper ordering, the first-arc selections and
+  // the seed: computed once per track (the fit attempts of Fit() receive it from this object)
+  if (!m_circle) {
+    std::vector<Point2D_xy> points_xy;
+    for (const auto& hit : m_edm4hepTrack.getTrackerHits()) {
+      const auto pos = hit.getPosition();
+      points_xy.emplace_back(pos.x, pos.y);
+    }
+    m_circle.emplace(points_xy);
+  }
+
   OrderLoopersByTrajectory(LooperPTThreshold);
   if (m_arcMode == 1) {
     // Recovery attempt: the z-based arc identification (pre-z-phi) forced regardless of the
@@ -519,12 +556,7 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
     SelectFirstArcHitsZ(true, LooperPTThreshold, RadiusForDisplacedTracking);
   } else if (m_arcMode == 2) {
     // Recovery attempt: the z-phi chain identification forced regardless of the looper gate.
-    SelectFirstArcHits();
-  } else if (m_arcMode == 3) {
-    // Recovery attempt: all the hits, no arc identification (the campaign-era behavior).
-    const auto allHits = m_edm4hepTrack.getTrackerHits();
-    m_fitHits.resize(allHits.size());
-    std::iota(m_fitHits.begin(), m_fitHits.end(), std::size_t{0});
+    SelectFirstArcHitsZPhiLocal();
   } else {
     // Primary selection: the z-based first-arc identification for loopers (the campaign
     // behavior), all the hits for non-loopers.
@@ -683,7 +715,6 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
                                                sigma_tanLambda);
   }
 
-  m_initialized = true;
 }
 
 /**
@@ -693,8 +724,7 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
  * reconstructed track contains several loops of the same particle: the loops cannot be
  * fitted with a single helix, only the hits of the first arc can.
  *
- * The first arc is the longest monotone-phi chain rooted at the trajectory start
- * (FirstArcPhiChain):
+ * The first arc is the longest monotone-phi chain rooted at the trajectory start:
  *   1. a circle is fitted to the xy projection of all the hits (FastCircleFit);
  *   2. the anchor, i.e. the start of the trajectory, is the hit closest to the reference
  *      point (the IP for prompt tracks);
@@ -705,14 +735,14 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
  * The construction does not use z, so it works also at theta ~ 90 deg, where the z ordering
  * degenerates.
  *
- * The chain runs regardless of the looper gate: this selection is a recovery attempt of the
- * fitter's attempt chain (arc mode 2), used for tracks that failed with the primary
+ * The chain runs regardless of the looper gate: this selection is the last attempt of the
+ * recovery chain of Fit() (arc mode 2), used for tracks that failed with the primary
  * selections. If the chain cannot be identified (fewer than 3 hits) all the hits are kept.
  *
  * m_edm4hepTrack keeps all its hits: only m_fitHits (the hits used for seeding and fitting)
  * is restricted to the first arc.
  */
-void GenfitTrack::SelectFirstArcHits() {
+void GenfitTrack::SelectFirstArcHitsZPhiLocal() {
 
   auto hits = m_edm4hepTrack.getTrackerHits();
   const std::size_t N = hits.size();
@@ -734,9 +764,8 @@ void GenfitTrack::SelectFirstArcHits() {
     points_xy.emplace_back(pos.x, pos.y);
   }
 
-  // Circle fit in the xy plane: it depends only on the hit geometry, so it is simply
-  // recomputed here (the same hits always give the same center).
-  FastCircleFit circle(points_xy);
+  // Circle fit in the xy plane of all the hits (computed once by InitializeTrack())
+  const FastCircleFit& circle = *m_circle;
   const double x0 = circle.x0();
   const double y0 = circle.y0();
 
@@ -765,7 +794,79 @@ void GenfitTrack::SelectFirstArcHits() {
     radial[i] = std::hypot(points_xy[i].x - x0, points_xy[i].y - y0);
   }
 
-  auto arc = FirstArcPhiChain(phi, radial, anchor);
+  // First arc: the longest monotone-phi chain rooted at the anchor. phi_local is measured from
+  // the anchor along each direction of travel (the wrap of the circle is absorbed by the
+  // 2*pi-periodic coordinate) and the longest chain with increasing phi_local, bounded steps and
+  // radially continuous neighbours is selected (a longest-increasing-subsequence with a step
+  // constraint). Hits that cannot be chained are left out, so stray hits cannot derail the
+  // sequence the way they can a greedy nearest-neighbour walk. Of the two directions, the one
+  // spiraling inward (energy loss) is kept.
+  constexpr double kMaxStep = 0.5; // [rad]
+  constexpr double kRTol = 5.0;    // [mm] radial continuity within one turn
+
+  std::vector<std::size_t> arc;
+  double bestTrend = 0.;
+
+  for (double dir : {1., -1.}) {
+    std::vector<double> u(N);
+    for (std::size_t i = 0; i < N; ++i) {
+      double d = (phi[i] - phi[anchor]) * dir;
+      d -= 2. * std::numbers::pi * std::floor(d / (2. * std::numbers::pi));
+      u[i] = d;
+    }
+    std::vector<std::size_t> order(N);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(order, [&u](std::size_t i, std::size_t j) { return u[i] < u[j]; });
+
+    // longest chain with increasing u, bounded step and radial continuity, rooted at the anchor
+    std::vector<int> length(N, 0);
+    std::vector<std::size_t> prev(N, N);
+    length[anchor] = 1;
+    for (std::size_t a = 0; a < N; ++a) {
+      const std::size_t i = order[a];
+      if (length[i] == 0)
+        continue;
+      for (std::size_t b = a + 1; b < N; ++b) {
+        const std::size_t j = order[b];
+        const double step = u[j] - u[i];
+        if (step > kMaxStep)
+          break; // u is sorted: no later hit can be closer
+        if (std::abs(radial[j] - radial[i]) > kRTol)
+          continue;
+        if (length[j] < length[i] + 1) {
+          length[j] = length[i] + 1;
+          prev[j] = i;
+        }
+      }
+    }
+
+    std::size_t end = anchor;
+    for (std::size_t i = 0; i < N; ++i) {
+      if (length[i] > length[end])
+        end = i;
+    }
+    std::vector<std::size_t> seq;
+    for (std::size_t i = end; i != N; i = prev[i]) {
+      seq.push_back(i);
+    }
+    std::ranges::reverse(seq);
+
+    // Radial trend of the chain: mean radius of the last third minus the first third, negative
+    // when the chain follows the direction of travel of a track that spirals inward (energy loss)
+    const std::size_t nSeq = seq.size();
+    const std::size_t third = std::max<std::size_t>(1, nSeq / 3);
+    double sumFirst = 0., sumLast = 0.;
+    for (std::size_t i = 0; i < third; ++i) {
+      sumFirst += radial[seq[i]];
+      sumLast += radial[seq[nSeq - 1 - i]];
+    }
+    const double trend = (sumLast - sumFirst) / third;
+    if (arc.empty() || trend < bestTrend) {
+      arc = std::move(seq);
+      bestTrend = trend;
+    }
+  }
+
   if (arc.size() < 3) {
     return; // the arc is not identifiable: keep all the hits
   }
@@ -780,14 +881,22 @@ void GenfitTrack::SelectFirstArcHits() {
 /**
  * @brief z-based first-arc hit selection (the pre-z-phi arc identification).
  *
- * Used as a recovery attempt when the main fit fails: it is a genuinely different hit
- * selection from the z-phi chain above and recovers part of the soft/looping tracks the
- * z-phi arc misses (the z-phi chain is optimized for the theta ~ 90 deg degeneracy).
+ * This is the primary hit selection for loopers (arc mode 0, `force` = false: applied only
+ * below `pTThresholdGeV`) and, forced regardless of pT, the first recovery attempt of the
+ * fallback chain (arc mode 1, also used by the circle-inlier, thinned, seed-scan and
+ * no-material attempts). It is a genuinely different hit selection from the z-phi chain above
+ * and recovers part of the soft/looping tracks the z-phi arc misses (the z-phi chain is
+ * optimized for the theta ~ 90 deg degeneracy).
  * Ported unchanged from the pre-z-phi implementation: the trajectory is ordered by the
  * better of the natural order and the |z - z_vertex| order, phi_local is unwrapped along
  * it, and the first arc is the sequence up to the first full turn (or the sawtooth restart).
- * The geometry products are computed locally: this runs only on recovery attempts of hard
- * tracks and must not share the cache of the z-phi selection.
+ * The geometry products are computed locally and are not shared with the z-phi selection.
+ * If no geometrically ordered sequence is found, all the hits are kept.
+ *
+ * @param force                      select the first arc regardless of the pT estimate
+ * @param pTThresholdGeV             looper pT threshold [GeV/c] (ignored if `force`)
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region: tells prompt loopers
+ *        (trajectory starting at the IP) from displaced ones when locating the trajectory start
  */
 void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double RadiusForDisplacedTracking) {
 
@@ -821,8 +930,8 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
     std::vector<std::size_t> order;
   } geo;
 
-  // (1) circle fit in the xy plane
-  FastCircleFit circle(points_xy);
+  // (1) circle fit in the xy plane of all the hits (computed once by InitializeTrack())
+  const FastCircleFit& circle = *m_circle;
 
   // (2) start of the trajectory: the hit closest to the IP decides the particle class. If it
   //     lies inside the vertex region (RadiusForDisplacedTracking), the particle comes from the
@@ -886,7 +995,6 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
   geo.pT_est = std::abs(0.3 * Bz * circle.rho()) / 1000.0; // 1000 is used to convert from m to mm
 
   // (3) phi around the center of the fitted circle for every hit
-  constexpr double kTwoPi = 6.28318530717958647692;
   geo.x0 = circle.x0();
   geo.y0 = circle.y0();
   geo.rho = circle.rho();
@@ -905,7 +1013,7 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
     double sum = 0.;
     for (std::size_t k = 1; k < seq.size(); ++k) {
       double dphi = phi_val[seq[k]] - phi_val[seq[k - 1]];
-      dphi -= kTwoPi * std::round(dphi / kTwoPi); // wrap to (-pi, pi]
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
       sum += std::abs(dphi);
     }
     return sum / (seq.size() - 1);
@@ -925,14 +1033,14 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
   double peak = 0.;
   for (std::size_t k = 1; k < N; ++k) {
     double dphi = phi_val[order[k]] - phi_val[order[k - 1]];
-    dphi -= kTwoPi * std::round(dphi / kTwoPi); // wrap to (-pi, pi]
+    dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
     psi += dphi;
-    if (std::abs(psi) >= kTwoPi) {
+    if (std::abs(psi) >= 2. * std::numbers::pi) {
       wrap = k;
       break;
     }
-    const double phiLocal = std::abs(psi) - kTwoPi * std::floor(std::abs(psi) / kTwoPi);
-    if (k > 1 && peak - phiLocal > 3.14159265358979323846 && phiLocal < 1.57079632679489661923) {
+    const double phiLocal = std::abs(psi) - 2. * std::numbers::pi * std::floor(std::abs(psi) / (2. * std::numbers::pi));
+    if (k > 1 && peak - phiLocal > std::numbers::pi && phiLocal < std::numbers::pi / 2.) {
       wrap = k; // sawtooth restart near 0 before a full turn is accumulated
       break;
     }
@@ -978,164 +1086,6 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
   m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
 }
 
-namespace {
-
-  // Mean radius of the last third minus the first third of a sequence: negative when the
-  // sequence follows the direction of travel of a track that spirals inward (energy loss).
-  double ArcRadialTrend(const std::vector<std::size_t>& seq, const std::vector<double>& radial) {
-    const std::size_t n = seq.size();
-    const std::size_t third = std::max<std::size_t>(1, n / 3);
-    double first = 0., last = 0.;
-    for (std::size_t i = 0; i < third; ++i) {
-      first += radial[seq[i]];
-      last += radial[seq[n - 1 - i]];
-    }
-    return (last - first) / third;
-  }
-
-} // namespace
-
-/**
- * @brief First arc as the longest monotone-phi chain from the anchor hit.
- *
- * phi_local is measured from the anchor along each direction of travel (the wrap of the
- * circle is absorbed by the 2*pi-periodic coordinate) and the longest chain with increasing
- * phi_local, bounded steps and radially continuous neighbours is selected (a longest-
- * increasing-subsequence with a step constraint). Hits that cannot be chained are left out,
- * so stray hits cannot derail the sequence the way they can a greedy nearest-neighbour walk.
- */
-std::vector<std::size_t> GenfitTrack::FirstArcPhiChain(const std::vector<double>& phi,
-                                                       const std::vector<double>& radial, std::size_t anchor) const {
-  constexpr double kTwoPi = 6.28318530717958647692;
-  constexpr double kMaxStep = 0.5; // [rad]
-  constexpr double kRTol = 5.0;    // [mm] radial continuity within one turn
-
-  const std::size_t N = phi.size();
-  std::vector<std::size_t> best;
-  double bestTrend = 0.;
-
-  for (double dir : {1., -1.}) {
-    std::vector<double> u(N);
-    for (std::size_t i = 0; i < N; ++i) {
-      double d = (phi[i] - phi[anchor]) * dir;
-      d -= kTwoPi * std::floor(d / kTwoPi);
-      u[i] = d;
-    }
-    std::vector<std::size_t> order(N);
-    std::iota(order.begin(), order.end(), std::size_t{0});
-    std::ranges::stable_sort(order, [&u](std::size_t i, std::size_t j) { return u[i] < u[j]; });
-
-    // longest chain with increasing u, bounded step and radial continuity, rooted at the anchor
-    std::vector<int> length(N, 0);
-    std::vector<std::size_t> prev(N, N);
-    length[anchor] = 1;
-    for (std::size_t a = 0; a < N; ++a) {
-      const std::size_t i = order[a];
-      if (length[i] == 0)
-        continue;
-      for (std::size_t b = a + 1; b < N; ++b) {
-        const std::size_t j = order[b];
-        const double step = u[j] - u[i];
-        if (step > kMaxStep)
-          break; // u is sorted: no later hit can be closer
-        if (std::abs(radial[j] - radial[i]) > kRTol)
-          continue;
-        if (length[j] < length[i] + 1) {
-          length[j] = length[i] + 1;
-          prev[j] = i;
-        }
-      }
-    }
-
-    std::size_t end = anchor;
-    for (std::size_t i = 0; i < N; ++i) {
-      if (length[i] > length[end])
-        end = i;
-    }
-    std::vector<std::size_t> seq;
-    for (std::size_t i = end; i != N; i = prev[i]) {
-      seq.push_back(i);
-    }
-    std::ranges::reverse(seq);
-
-    const double trend = ArcRadialTrend(seq, radial);
-    if (best.empty() || trend < bestTrend) {
-      best = std::move(seq);
-      bestTrend = trend;
-    }
-  }
-  return best;
-}
-
-/**
- * @brief Restrict the hits used for seeding and fitting to the silicon (planar) hits.
- *
- * Last-resort fallback when the fit with all the hits, or with the first-arc hits of a looper,
- * fails: the silicon hits are much more precise than the drift chamber ones (whose z resolution
- * is of the order of cm) and a fit with them alone often converges where the full one does not.
- * The output track keeps all its hits as before.
- *
- * @return true if at least 3 silicon hits are available for the fit.
- */
-bool GenfitTrack::RestrictToSiliconHits() {
-
-  auto hits = m_edm4hepTrack.getTrackerHits();
-
-  std::vector<std::size_t> silicon;
-  silicon.reserve(m_fitHits.size());
-  for (const std::size_t idx : m_fitHits) {
-    if (hits[idx].isA<edm4hep::TrackerHitPlane>()) {
-      silicon.push_back(idx);
-    }
-  }
-
-  if (silicon.size() < 3) {
-    return false;
-  }
-
-  m_fitHits = std::move(silicon);
-
-  const auto firstPos = hits[m_fitHits.front()].getPosition();
-  const auto lastPos = hits[m_fitHits.back()].getPosition();
-  m_firstHitReferencePoint = TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
-  m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
-
-  return true;
-}
-
-/**
- * @brief Thin the hits used for seeding and fitting to at most `target` evenly spaced hits.
- *
- * Recovery fallback for tracks whose fit does not converge even on the first arc: a strongly
- * thinned hit set accumulates less multiple scattering and measurement noise, and the fit often
- * converges where the full set does not. The output track keeps all its hits as before.
- *
- * @param target Maximum number of hits kept; must be >= 3, otherwise the hit set is unchanged.
- */
-void GenfitTrack::RestrictToEvenlySpacedHits(std::size_t target) {
-
-  auto hits = m_edm4hepTrack.getTrackerHits();
-  const std::size_t n = m_fitHits.size();
-
-  if (target < 3 || n <= target) {
-    return;
-  }
-
-  std::vector<std::size_t> thinned;
-  thinned.reserve(target);
-  const std::size_t stride = (n + target - 1) / target;
-  for (std::size_t k = 0; k < n && thinned.size() < target; k += stride) {
-    thinned.push_back(m_fitHits[k]);
-  }
-  thinned.back() = m_fitHits.back(); // the last hit of the arc is always kept
-  m_fitHits = std::move(thinned);
-
-  const auto firstPos = hits[m_fitHits.front()].getPosition();
-  const auto lastPos = hits[m_fitHits.back()].getPosition();
-  m_firstHitReferencePoint = TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
-  m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
-}
-
 /**
  * @brief Restrict the hits used for the fit to the inliers of a robust (RANSAC) circle fit,
  *        ordered along that circle.
@@ -1144,12 +1094,12 @@ void GenfitTrack::RestrictToEvenlySpacedHits(std::size_t target) {
  * circle fit lands between the particles and every fit attempt fails or returns garbage. The
  * inliers of the dominant circle follow one turn of one particle, and ordering them by their
  * angle around that circle (sequence starting after the largest angular gap) gives GENFIT the
- * path order it needs. The output track keeps all its hits as before.
+ * path order it needs. Only m_fitHits is restricted: the output track keeps all its hits.
  *
- * @param toleranceMm Maximum distance from the fitted circle for a hit to count as an inlier.
+ * @param toleranceMm Maximum distance [mm] from the fitted circle for a hit to count as an inlier.
  * @return true if at least 8 inliers were found.
  */
-bool GenfitTrack::RestrictToCircleInliers(double toleranceMm) {
+bool GenfitTrack::SelectHitsRANSACCircleXY(double toleranceMm) {
 
   auto hits = m_edm4hepTrack.getTrackerHits();
   const std::size_t n = m_fitHits.size();
@@ -1166,7 +1116,7 @@ bool GenfitTrack::RestrictToCircleInliers(double toleranceMm) {
 
   // RANSAC: circumcircles of deterministic hit triplets, keep the largest inlier set
   std::size_t bestCount = 0;
-  double bestX = 0., bestY = 0., bestRho = 0.;
+  double bestX = 0., bestY = 0.;
   std::vector<std::size_t> bestInliers;
 
   for (std::size_t k = 0; k < 80; ++k) {
@@ -1203,7 +1153,6 @@ bool GenfitTrack::RestrictToCircleInliers(double toleranceMm) {
       bestCount = inliers.size();
       bestX = cx;
       bestY = cy;
-      bestRho = rho;
       bestInliers = std::move(inliers);
     }
   }
@@ -1223,10 +1172,9 @@ bool GenfitTrack::RestrictToCircleInliers(double toleranceMm) {
 
   std::size_t seam = 0;
   double gapMax = -1.;
-  constexpr double kTwoPi = 6.28318530717958647692;
   for (std::size_t k = 0; k < angleIndex.size(); ++k) {
     const double gap = (k + 1 < angleIndex.size()) ? angleIndex[k + 1].first - angleIndex[k].first
-                                                   : angleIndex[0].first + kTwoPi - angleIndex[k].first;
+                                                   : angleIndex[0].first + 2. * std::numbers::pi - angleIndex[k].first;
     if (gap > gapMax) {
       gapMax = gap;
       seam = k;
@@ -1283,9 +1231,10 @@ bool GenfitTrack::RestrictToCircleInliers(double toleranceMm) {
  *     The variance is (omega_factor * omega)^2.
  *
  * - z0 (longitudinal impact parameter):
- *     Uses the absolute value of the initial z position as a scale.
- *     Scales it using z0_factor (default 0.1).
- *     The variance is (z0_factor * |z_init_z|)^2.
+ *     Uses the z distance between the seed position and the reference point as a scale.
+ *     Scales it using z0_factor (default 0.1), with a floor of 1e-3 mm that keeps the
+ *     covariance positive definite when the reference point lies on the track.
+ *     The variance is max(z0_factor * |z_seed - z_ref|, 1e-3 mm)^2.
  *
  * - tanLambda (dip angle):
  *     Uses sigma_tanLambda if provided, otherwise a default value of 0.1.
@@ -1302,7 +1251,7 @@ bool GenfitTrack::RestrictToCircleInliers(double toleranceMm) {
  *
  * - Returns the covariance matrix in Cartesian state representation.
  *
- * @param Bz Magnetic field component along the z axis.
+ * @param Bz Magnetic field component along the z axis [T].
  * @param Charge Particle charge hypothesis (+1 or -1).
  * @param sigma_d0 Optional uncertainty on d0 [mm] (default 0.05).
  * @param sigma_phi Optional uncertainty on phi [rad] (default 0.1).
@@ -1362,7 +1311,7 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  *
  * The procedure is as follows:
  *
- * - Extracts 3D hit positions (x, y, z) from the input track.
+ * - Extracts 3D hit positions (x, y, z) of the fit hits (m_fitHits).
  *
  * - Projects the hits onto the XY plane and performs a circular fit:
  *     - Uses FastCircleFit to determine the best-fit circle.
@@ -1399,7 +1348,7 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  *     - Momentum  : (px, py, pz)
  *     - Charge    : +-1
  *
- * @param Bz Magnetic field component along the z-axis.
+ * @param Bz Magnetic field component along the z-axis [T].
  *
  * @return HelperInitialization structure with initial track parameters.
  */
@@ -1439,8 +1388,9 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParameters(double B
     sumR2 += R * R;
   }
 
-  // Circle fit (XY)
-  FastCircleFit circle(points_xy);
+  // Circle fit (XY): if all the hits are used, the circle of all the hits computed by
+  // InitializeTrack() is reused
+  const FastCircleFit circle = (N == hits.size()) ? *m_circle : FastCircleFit(points_xy);
 
   Point2D_xy closestPoint = circle.closestPointTo(referencePoint_xy);
   Point2D_xy tangent_xy = circle.tangentAtPCA(closestPoint, points_xy[1]);
@@ -1540,7 +1490,7 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParameters(double B
  *     - edm4hep::SenseWireHit: wire measurement   (detID = 1)
  * - Wraps each measurement into a genfit::TrackPoint
  *   and inserts it into the genfit::Track.
- * - Terminates execution if an unsupported hit type is found.
+ * - Throws std::runtime_error if an unsupported hit type is found.
  *
  * @param particle_hypotesis PDG code hypothesis (sign adjusted internally).
  * @param debug_lvl Debug verbosity level passed to measurement constructors.
@@ -1616,611 +1566,591 @@ void GenfitTrack::CreateGenFitTrack(int particle_hypotesis, int debug_lvl) {
 }
 
 /**
- * @brief Run one core GENFIT fit of the track built by CreateGenFitTrack().
+ * @brief Fit the track: the primary attempt and, if it fails and `RunFallback` is set, the
+ *        recovery chain.
  *
- * This method fits the `GenfitTrack` object using the specified fitting strategy
- * (Deterministic Annealing Filter, standard Kalman, or Kalman with reference track),
- * and updates the associated `edm4hep::Track` track states at key locations:
- * the Interaction Point (IP), the first hit, and the last hit.
+ * The attempts are run in this order and the fit stops at the first success:
+ *   0. primary attempt: the automatic hit selection of InitializeTrack(), i.e. the z-based first
+ *      arc for loopers (pT estimate below LooperPTThreshold), all the hits otherwise;
+ * then, only if `RunFallback` is set (recovery chain):
+ *   1. the z-based first arc, forced regardless of the pT estimate;
+ *   2. the silicon hits only;
+ *   3. the inliers of the dominant circle (SelectHitsRANSACCircleXY());
+ *   4. a thinned set (at most 50 hits) of the circle inliers;
+ *   5. the momentum-seed scan (0.2, 0.7, 2 GeV/c) on the thinned circle inliers;
+ *   6. the circle inliers without material effects;
+ *   7. the thinned circle inliers without material effects;
+ *   8. the z-phi first arc (SelectFirstArcHitsZPhiLocal()) as last resort. It runs last on
+ *      purpose: it is the one selection that can converge to a wrong hit set where a later
+ *      attempt would find the right one, so it only rescues tracks every other attempt has
+ *      failed on.
+ * Attempts 3 to 7 start from the z-based first arc. The order and composition of the recovery
+ * chain are those of the campaign-era fitter (k4RecTracker 54b78e0, behind the 9500-event
+ * reference validation).
  *
- * If DAF is used and `FilterHits` is enabled, track hits are filtered after fitting
- * based on their measurement weights, retaining only accepted hits in `m_fittedHits`.
+ * Each attempt is defined by a hit selection:
+ *   - `arcMode`: first-arc selection of InitializeTrack() (0 = primary selection, 1 = z-based
+ *     first arc, 2 = z-phi first arc);
+ *   - `siliconOnly`: keep only the silicon (planar) hits (at least 3 are needed, otherwise the
+ *     attempt is skipped);
+ *   - `circleInliers`: keep only the inliers of the dominant circle (at least 8 are needed,
+ *     otherwise the attempt is skipped);
+ *   - `thinTarget`: if > 0, keep at most this number of evenly spaced hits (the last hit is
+ *     always kept);
+ *   - `seedOverride`: if > 0, seed momentum magnitude [GeV/c];
+ *   - `noMaterial`: fit without the GENFIT material effects.
  *
- * The method also computes helix parameters (d0, z0, phi, omega, tanLambda) for each
- * track state based on the fitted position and momentum, taking into account the
- * assumed charge hypothesis and magnetic field.
+ * Within one attempt, each particle hypothesis is fitted on a fresh instance built from the
+ * input track (same hit ordering) and initialized with the configuration recorded by
+ * InitializeTrack(), so that no state of a failed attempt can leak into the next one. A fit is
+ * accepted if it converges with chi2 > 0 and ndf > 0; exceptions of the fit (including an
+ * unknown FitterType) count as a failed fit. The fit with the best chi2/ndf over the hypotheses
+ * (only the first one if `singleEvaluation` is set) is adopted by this object, which then holds
+ * the fitted track.
  *
- * @param FitterType Fitting strategy to use (https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf):
+ * The GENFIT fit of one instance uses the specified fitting strategy and fills the track
+ * states at the IP, the first hit and the last hit. If DAF is used and `FilterHits` is enabled,
+ * the hits with a measurement weight > 1e-5 are collected in `m_pendingFittedHits` and created
+ * by CreateFilteredHits(). Any exception during the fit or the state extrapolation makes the
+ * fit fail (chi2 = ndf = -1 on the output tracks of that instance).
+ *
+ * Both output tracks carry the chi2, ndf and the AtIP / AtFirstHit / AtLastHit track states of
+ * the fit:
+ *   - GetTrack_edm4hep(): all the hits of the input track, also those not used by the fit
+ *     (e.g. the hits of the later turns of a looper, or the drift chamber hits of a
+ *     silicon-only fit);
+ *   - GetTrackWithFit_edm4hep(): only the filtered hits, added by CreateFilteredHits().
+ *
+ * @param FitterType  fitting strategy
+ *        (https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf):
  *        - "DAF"        : Deterministic Annealing Filter
  *        - "KALMAN"     : Standard Kalman filter
  *        - "KALMAN_REF" : Kalman filter with reference track
- * @param debug_lvl   Gaudi-compatible verbosity level for debug output
- *                       - 0 or >= 3 = silent
- *                       - 2 = fit results, track states, and fit failures
- *                       - 1 = level 2 output + detailed fitter information
- * @param Beta_init   Initial annealing parameter (only for DAF, default = 100)
- * @param Beta_final  Final annealing parameter (only for DAF, default = 0.1)
- * @param Beta_steps  Number of annealing steps (only for DAF, default = 10)
- * @param FilterHits  If true and DAF is used, applies hit filtering after fitting (default = true)
+ * @param debug_lvl   verbosity: 2 = attempts, seeds, fit results and failures;
+ *                    1 = level 2 + GENFIT fitter output; any other value = silent
+ * @param Beta_init   initial DAF annealing temperature (DAF only)
+ * @param Beta_final  final DAF annealing temperature (DAF only)
+ * @param Beta_steps  number of DAF annealing steps (DAF only)
+ * @param FilterHits  keep only the hits with a DAF weight > 1e-5 in the filtered-hit track
+ *                    and in the hits of CreateFilteredHits() (DAF only)
+ * @param RunFallback run the recovery chain after a failed primary attempt
+ * @param particleHypotheses PDG codes to try (e.g. {11,13,211,321,2212}); must not be empty
+ * @param singleEvaluation   fit only the first particle hypothesis
  *
- * @return true if the fit was successful, false otherwise.
- *
- * @note If any exception occurs during fitting or state extrapolation, the function
- *       returns false and does not update the track.
+ * @return true if the fit succeeded; on failure the object is unchanged and the track must be
+ *         discarded
+ * @throws std::logic_error if InitializeTrack() was not called;
+ *         std::invalid_argument if `particleHypotheses` is empty
  */
-bool GenfitTrack::FitCore(std::string FitterType, int debug_lvl, std::optional<double> Beta_init,
-                          std::optional<double> Beta_final, std::optional<int> Beta_steps,
-                          std::optional<bool> FilterHits, bool NoMaterial) {
-
-  const bool showFitDiagnostics = (debug_lvl == 1 || debug_lvl == 2);
-  const bool showFitterDiagnostics = (debug_lvl == 1);
-
-  // The navigator is process-global. GeoNavigatorStateGuard saves a backup of the navigator and
-  // restores it when GeoNavigatorStateGuard is destroyed.
-  // This step initalizes the navigator with the fit seed (position and momentum).
-  GeoNavigatorStateGuard geoStateGuard;
-  TGeoNavigator* navigator = gGeoManager->GetCurrentNavigator();
-  navigator->ResetState();
-  navigator->CdTop();
-  navigator->FindNode(m_posInit.X(), m_posInit.Y(), m_posInit.Z()); // seed position, in cm
-
-  // Initialize the genfit fitter
-  std::unique_ptr<genfit::AbsKalmanFitter> genfitFitter = nullptr;
-
-  if (FitterType == "DAF") {
-
-    auto daf = std::make_unique<genfit::DAF>(true, 1e-3, 1e-3);
-    daf->setAnnealingScheme(Beta_init.value(), Beta_final.value(), Beta_steps.value());
-    daf->setProbCut(1e-5);
-    daf->setConvergenceDeltaWeight(1e-2);
-
-    genfitFitter = std::move(daf);
-
-  } else if (FitterType == "KALMAN") {
-
-    genfitFitter = std::make_unique<genfit::KalmanFitter>();
-
-  } else if (FitterType == "KALMAN_REF") {
-
-    genfitFitter = std::make_unique<genfit::KalmanFitterRefTrack>();
-
-  } else {
-
-    throw std::invalid_argument("Unknown fit method: " + FitterType);
-  }
-
-  genfitFitter->setDebugLvl(showFitterDiagnostics ? 1 : 0);
-
-  // Recovery option: turn the material effects off for this fit. The step-size oscillations of
-  // the energy-loss machinery at steep material boundaries can generate non positive-definite
-  // transport noise and kill the Kalman recursion; for a first-arc fit the material budget is
-  // tiny, so a fit without material effects is an acceptable last resort. Restored on exit.
-  struct NoMaterialGuard {
-    genfit::MaterialEffects* effects;
-    bool active;
-    explicit NoMaterialGuard(bool on) : effects(genfit::MaterialEffects::getInstance()), active(on) {
-      if (active) {
-        effects->setNoEffects(true);
-      }
-    }
-    ~NoMaterialGuard() {
-      if (active) {
-        effects->setNoEffects(false);
-      }
-    }
-  } noMaterialGuard(NoMaterial);
-
-  // Process track
-  genfit::Track genfitTrack = *m_genfitTrack;
-  genfit::AbsTrackRep* trackRep = genfitTrack.getTrackRep(0);
-
-  try {
-
-    genfitFitter->processTrackWithRep(&genfitTrack, trackRep);
-
-  } catch (const std::exception& e) {
-
-    if (showFitDiagnostics) {
-      std::cerr << "Exception during track fitting: " << e.what() << std::endl;
-    }
-    m_edm4hepTrack.setChi2(-1);
-    m_edm4hepTrack.setNdf(-1);
-
-    m_trackWithFit.setChi2(-1);
-    m_trackWithFit.setNdf(-1);
-
-    return false;
-  }
-
-  if (genfitFitter->isTrackFitted(&genfitTrack, trackRep)) {
-
-    // The fitted hit data is collected in m_pendingFittedHits (class member): the caller
-    // decides the output collection via CreateFilteredHits().
-
-    // Hit Filtering based on measurement weights (if FitterType == "DAF" and FilterHits == true)
-    if (FilterHits.value() && FitterType == "DAF") {
-
-      int numPoints = genfitTrack.getNumPoints();
-      for (int idx = 0; idx < numPoints; idx++) {
-
-        // Retrieve the genfit::TrackPoint for this index and get its associated fitter information.
-        // Each TrackPoint can have one or more assigned measurements:
-        // - Planar measurements: typically 1 measurement
-        // - Drift chamber hits: typically 2 measurements (left and right positions)
-        //
-        // The loop iterates over all measurements to check their assigned weights and determine
-        // whether the hit should be accepted or discarded.
-        auto point_track = genfitTrack.getPoint(idx);
-        auto fitterInfo = point_track->getFitterInfo(trackRep);
-        genfit::KalmanFitterInfo* kfi = static_cast<genfit::KalmanFitterInfo*>(fitterInfo);
-
-        unsigned int nMeas = kfi->getNumMeasurements();
-        bool isAccepted = false;
-
-        for (unsigned int j = 0; j < nMeas; j++) {
-          genfit::MeasurementOnPlane* mop = kfi->getMeasurementOnPlane(j);
-          double weight = mop->getWeight();
-
-          // Weight threshold: 1e-5
-          // - Genfit assigns 1e-10 to measurements it discards.
-          // - Exception: when left and right hits are very close (within detector resolution),
-          //   both may get weight 0.5. In this case, we resolve the ambiguity by selecting the left hit.
-          if (weight > 1e-5) {
-            isAccepted = true;
-            break;
-          }
-        }
-
-        if (isAccepted) {
-          // Retrieving the fitted state averages the forward and backward Kalman
-          // states. This can fail for an otherwise fitted track when one point has
-          // an ill-conditioned covariance matrix. Do not let such a point abort the
-          // full event; omit it from the filtered-hit output instead.
-          genfit::MeasuredStateOnPlane measState;
-          try {
-            measState = kfi->getFittedState();
-          } catch (const std::exception& e) {
-            if (showFitDiagnostics) {
-              std::cerr << "Exception retrieving fitted hit state: " << e.what() << std::endl;
-            }
-            continue;
-          }
-
-          // Extract the 3D position of the fitted state
-          TVector3 pos = measState.getPos();
-
-          // Extract the measurement plane's orientation vectors
-          auto planeMeas = measState.getPlane();
-          auto U = planeMeas->getU(); // Plane u-direction
-          auto V = planeMeas->getV(); // Plane v-direction
-          auto O = planeMeas->getO(); // Plane origin
-
-          // Extract covariance matrix in Genfit's 6D (pos+momentum) space
-          TMatrixDSym covMatrix_cm_gev = measState.get6DCov();
-
-          // Scale the covariance matrix from cm/GeV to desired mm/GeV
-          TMatrixDSym covMatrix = covMatrix_cm_gev;
-          for (int i = 0; i < 6; ++i) {
-            for (int j = 0; j < 6; ++j) {
-              double scale = 1.0;
-              bool pos_i = (i < 3);
-              bool pos_j = (j < 3);
-              if (pos_i && pos_j)
-                scale = 100.0; // position-position
-              else if (pos_i || pos_j)
-                scale = 10.0; // position-momentum
-              covMatrix(i, j) *= scale;
-            }
-          }
-
-          // Extract only the 3x3 position covariance submatrix
-          TMatrixDSym covXYZ(3);
-          for (int i = 0; i < 3; i++) {
-            for (int j = 0; j < 3; j++) {
-              covXYZ(i, j) = covMatrix(i, j);
-            }
-          }
-
-          // Convert plane axes to TVector3 for error computation
-          TVector3 u(U.X(), U.Y(), U.Z());
-          TVector3 v(V.X(), V.Y(), V.Z());
-
-          // Convert plane axes to TVectorD for similarity calculation with covariance
-          TVectorD uVec(3);
-          uVec[0] = U.X();
-          uVec[1] = U.Y();
-          uVec[2] = U.Z();
-          TVectorD vVec(3);
-          vVec[0] = V.X();
-          vVec[1] = V.Y();
-          vVec[2] = V.Z();
-
-          // Compute variances along plane directions using covariance similarity
-          double var_u = covXYZ.Similarity(uVec);
-          double var_v = covXYZ.Similarity(vVec);
-
-          // Convert variance to standard deviation (errors)
-          double err_u = std::sqrt(var_u);
-          double err_v = std::sqrt(var_v);
-
-          // Identify the digi hit of this point: the measurement hitId is the 1-based
-          // position of the hit in m_edm4hepTrack (see CreateGenFitTrack)
-          const int hitId = point_track->getRawMeasurement(0)->getHitId();
-          const uint64_t digiCellID = m_edm4hepTrack.getTrackerHits(hitId - 1).getCellID();
-
-          m_pendingFittedHits.push_back({pos, covXYZ, err_u, err_v, u, v, digiCellID, hitId - 1});
-        }
-      }
-    }
-
-    // getFittedState() averages the forward/backward Kalman states and can throw
-    // a std::exception (e.g. an ill-conditioned covariance)
-    genfit::MeasuredStateOnPlane fittedState;
-
-    // TrackState at the first hit. The reference point is the corresponding
-    // digi-hit position; UpdateTrackState moves the fitted state to the
-    // transverse PCA with respect to that pivot.
-    edm4hep::TrackState trackStateFirstHit;
-    try {
-      fittedState = genfitTrack.getFittedState();
-      trackStateFirstHit = UpdateTrackState(fittedState, m_firstHitReferencePoint, edm4hep::TrackState::AtFirstHit);
-    } catch (const std::exception& e) {
-      if (showFitDiagnostics) {
-        std::cerr << "Exception creating TrackState at first hit: " << e.what() << std::endl;
-      }
-      m_edm4hepTrack.setChi2(-1);
-      m_edm4hepTrack.setNdf(-1);
-      m_trackWithFit.setChi2(-1);
-      m_trackWithFit.setNdf(-1);
-
-      return false;
-    }
-
-    // TrackState at the last hit, using the last digi-hit position as pivot.
-    edm4hep::TrackState trackStateLastHit;
-    try {
-      fittedState = genfitTrack.getFittedState(genfitTrack.getNumPoints() - 1);
-      trackStateLastHit = UpdateTrackState(fittedState, m_lastHitReferencePoint, edm4hep::TrackState::AtLastHit);
-    } catch (const std::exception& e) {
-      if (showFitDiagnostics) {
-        std::cerr << "Exception creating TrackState at last hit: " << e.what() << std::endl;
-      }
-      m_edm4hepTrack.setChi2(-1);
-      m_edm4hepTrack.setNdf(-1);
-      m_trackWithFit.setChi2(-1);
-      m_trackWithFit.setNdf(-1);
-
-      return false;
-    }
-
-    // TrackState at the nominal IP. m_vpReferencePoint is used as pivot point
-    genfit::TrackPoint* tp = genfitTrack.getPointWithFitterInfo(0);
-    auto* fi = static_cast<genfit::KalmanFitterInfo*>(tp->getFitterInfo(trackRep));
-    edm4hep::TrackState trackStateIP;
-
-    try {
-      fittedState = fi->getFittedState(true);
-      trackStateIP = UpdateTrackState(
-          fittedState, m_vpReferencePoint,
-          edm4hep::TrackState::AtIP); // N.B. trackState does not carry meaningful information for displaced tracks
-    } catch (const std::exception& e) {
-      // The point-0 state can fail on ill-conditioned measurement averages; the globally
-      // smoothed state (already used above) is a valid fallback instead of losing the track
-      try {
-        fittedState = genfitTrack.getFittedState();
-        trackStateIP = UpdateTrackState(fittedState, m_vpReferencePoint, edm4hep::TrackState::AtIP);
-      } catch (const std::exception&) {
-        if (showFitDiagnostics) {
-          std::cerr << "Exception creating TrackState at IP: " << e.what() << std::endl;
-        }
-
-        m_edm4hepTrack.setChi2(-1);
-        m_edm4hepTrack.setNdf(-1);
-        m_trackWithFit.setChi2(-1);
-        m_trackWithFit.setNdf(-1);
-
-        return false;
-      }
-    }
-
-    // The filtered hits are committed by CreateFilteredHits(): they must be created in the
-    // collection where they will live (an EDM4hep object cannot be shared between two
-    // collections), and only the caller knows that collection.
-
-    if (showFitDiagnostics) {
-
-      std::cout << "GenfitTrack    DEBUG : TrackState at IP: " << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  D0: " << trackStateIP.D0 << " mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  Z0: " << trackStateIP.Z0 << " mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  phi: " << trackStateIP.phi << " rad" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  omega: " << trackStateIP.omega << " 1/mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  tanLambda: " << trackStateIP.tanLambda << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  location: " << trackStateIP.location << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  reference point: (" << trackStateIP.referencePoint.x << ", "
-                << trackStateIP.referencePoint.y << ", " << trackStateIP.referencePoint.z << ") mm" << std::endl;
-
-      std::cout << "\nGenfitTrack   DEBUG : TrackState at First Hit: " << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  D0: " << trackStateFirstHit.D0 << " mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  Z0: " << trackStateFirstHit.Z0 << " mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  phi: " << trackStateFirstHit.phi << " rad" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  omega: " << trackStateFirstHit.omega << " 1/mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  tanLambda: " << trackStateFirstHit.tanLambda << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  location: " << trackStateFirstHit.location << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  reference point: (" << trackStateFirstHit.referencePoint.x << ", "
-                << trackStateFirstHit.referencePoint.y << ", " << trackStateFirstHit.referencePoint.z << ") mm"
-                << std::endl;
-
-      std::cout << "\nGenfitTrack   DEBUG : TrackState at Last Hit: " << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  D0: " << trackStateLastHit.D0 << " mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  Z0: " << trackStateLastHit.Z0 << " mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  phi: " << trackStateLastHit.phi << " rad" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  omega: " << trackStateLastHit.omega << " 1/mm" << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  tanLambda: " << trackStateLastHit.tanLambda << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  location: " << trackStateLastHit.location << std::endl;
-      std::cout << "GenfitTrack    DEBUG :  reference point: (" << trackStateLastHit.referencePoint.x << ", "
-                << trackStateLastHit.referencePoint.y << ", " << trackStateLastHit.referencePoint.z << ") mm\n"
-                << std::endl;
-    }
-
-    m_edm4hepTrack.addToTrackStates(trackStateIP);
-    m_edm4hepTrack.addToTrackStates(trackStateFirstHit);
-    m_edm4hepTrack.addToTrackStates(trackStateLastHit);
-
-    m_trackWithFit.addToTrackStates(trackStateIP);
-    m_trackWithFit.addToTrackStates(trackStateFirstHit);
-    m_trackWithFit.addToTrackStates(trackStateLastHit);
-
-    m_edm4hepTrack.setChi2(genfitTrack.getFitStatus()->getChi2());
-    m_edm4hepTrack.setNdf(genfitTrack.getFitStatus()->getNdf());
-
-    m_trackWithFit.setChi2(genfitTrack.getFitStatus()->getChi2());
-    m_trackWithFit.setNdf(genfitTrack.getFitStatus()->getNdf());
-
-    return true;
-
-  } else {
-    if (showFitDiagnostics) {
-      std::cerr << "Fit not converged: chi2/ndf = " << genfitTrack.getFitStatus(trackRep)->getChi2() << "/"
-                << genfitTrack.getFitStatus(trackRep)->getNdf() << std::endl;
-    }
-    m_edm4hepTrack.setChi2(-1);
-    m_edm4hepTrack.setNdf(-1);
-
-    m_trackWithFit.setChi2(-1);
-    m_trackWithFit.setNdf(-1);
-
-    return false;
-  }
-}
-
 bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<double> Beta_init,
-                      std::optional<double> Beta_final, std::optional<int> Beta_steps,
-                      std::optional<bool> FilterHits, bool RunFallback, const std::vector<int>& particleHypotheses,
-                      bool singleEvaluation, int probeSteps) {
+                      std::optional<double> Beta_final, std::optional<int> Beta_steps, std::optional<bool> FilterHits,
+                      bool RunFallback, const std::vector<int>& particleHypotheses, bool singleEvaluation) {
 
-  if (!m_initialized) {
-    throw std::logic_error("GenfitTrack::Fit: InitializeTrack must be called before Fit");
-  }
   if (particleHypotheses.empty()) {
     throw std::invalid_argument("GenfitTrack::Fit: empty particle hypothesis list");
   }
 
   const bool showFitDiagnostics = (debug_lvl == 1 || debug_lvl == 2);
+  const bool showFitterDiagnostics = (debug_lvl == 1);
 
-  // The accepted fit: the first successful attempt of the chain and, within one attempt, the
-  // best chi2/ndf over the particle hypotheses.
-  std::unique_ptr<GenfitTrack> winner;
+  // =========================
+  // GENFIT fit of one instance (the genfit::Track built by CreateGenFitTrack()); on success the
+  // track states, chi2 and ndf are set on its output tracks. Throws std::invalid_argument for an
+  // unknown FitterType (a failed fit for the caller).
+  // =========================
+  auto runGenfit = [&](GenfitTrack& t, bool NoMaterial) -> bool {
+    // The navigator is process-global. GeoNavigatorStateGuard saves a backup of the navigator and
+    // restores it when GeoNavigatorStateGuard is destroyed.
+    // This step initalizes the navigator with the fit seed (position and momentum).
+    GeoNavigatorStateGuard geoStateGuard;
+    TGeoNavigator* navigator = gGeoManager->GetCurrentNavigator();
+    navigator->ResetState();
+    navigator->CdTop();
+    navigator->FindNode(t.m_posInit.X(), t.m_posInit.Y(), t.m_posInit.Z()); // seed position, in cm
 
-  // One fit attempt with one hit selection and one particle hypothesis, run on a fresh instance
-  // (same hit ordering) so that no state of a failed attempt can leak into the
-  // next one. Returns nullptr when the configuration is restricted away, or the fit fails or
-  // is not valid.
-  auto attemptOne = [&](int arcMode, bool siOnly, int thinTarget, double seedOverride, bool noMaterial,
-                        bool ransacInliers, int betaStepsOverride,
-                        int particleHypothesis) -> std::unique_ptr<GenfitTrack> {
-    auto attempt = std::make_unique<GenfitTrack>(m_originalTrack, m_skipTrackOrdering, m_wireInfo, m_dcDecoder,
-                                                 m_fieldMap);
-    attempt->m_vpReferencePoint = m_vpReferencePoint;
-    attempt->m_arcMode = arcMode;
+    // Initialize the genfit fitter
+    std::unique_ptr<genfit::AbsKalmanFitter> genfitFitter = nullptr;
 
-    const auto& cfg = m_initConfig;
-    attempt->InitializeTrack(cfg.radiusForDisplacedTracking, cfg.useFirstHitAsReference, cfg.initializationType,
-                             cfg.trackStateLocation, cfg.initPosition, cfg.initMomentum, cfg.looperPTThreshold,
-                             seedOverride, cfg.sigmaD0, cfg.sigmaPhi, cfg.omegaFactor, cfg.z0Factor,
-                             cfg.sigmaTanLambda);
+    if (FitterType == "DAF") {
 
-    if (siOnly && !attempt->RestrictToSiliconHits()) {
-      return nullptr;
+      auto daf = std::make_unique<genfit::DAF>(true, 1e-3, 1e-3);
+      daf->setAnnealingScheme(Beta_init.value(), Beta_final.value(), Beta_steps.value());
+      daf->setProbCut(1e-5);
+      daf->setConvergenceDeltaWeight(1e-2);
+
+      genfitFitter = std::move(daf);
+
+    } else if (FitterType == "KALMAN") {
+
+      genfitFitter = std::make_unique<genfit::KalmanFitter>();
+
+    } else if (FitterType == "KALMAN_REF") {
+
+      genfitFitter = std::make_unique<genfit::KalmanFitterRefTrack>();
+
+    } else {
+
+      throw std::invalid_argument("Unknown fit method: " + FitterType);
     }
 
-    if (ransacInliers && !attempt->RestrictToCircleInliers(3.0)) {
-      return nullptr;
-    }
+    genfitFitter->setDebugLvl(showFitterDiagnostics ? 1 : 0);
 
-    if (thinTarget > 0) {
-      attempt->RestrictToEvenlySpacedHits(static_cast<std::size_t>(thinTarget));
-    }
-
-    const int betaSteps = betaStepsOverride > 0 ? betaStepsOverride : Beta_steps.value();
-
-    if (showFitDiagnostics) {
-      const auto init = attempt->GetInitialization();
-      std::cout << "GenfitTrack: initial seed for the track fit:" << std::endl;
-      std::cout << "  Initial position [mm]: (" << init.Position.X() / dd4hep::mm << ", " << init.Position.Y() / dd4hep::mm
-                << ", " << init.Position.Z() / dd4hep::mm << ")" << std::endl;
-      std::cout << "  Initial momentum [GeV/c]: (" << init.Momentum.X() << ", " << init.Momentum.Y() << ", "
-                << init.Momentum.Z() << ")" << std::endl;
-      std::cout << "  Charge hypothesis: " << init.Charge << std::endl;
-      std::cout << "  Hits used for the fit: " << init.NumHits << " / " << m_originalTrack.getTrackerHits().size()
-                << std::endl;
-      std::cout << "  Initial covariance matrix:" << std::endl;
-      init.CovMatrix.Print();
-      std::cout << std::endl;
-    }
-
-    attempt->CreateGenFitTrack(particleHypothesis, showFitDiagnostics ? 1 : 0);
-
-    bool isFit = false;
-    try {
-      isFit = attempt->FitCore(FitterType, debug_lvl, Beta_init, Beta_final, betaSteps, FilterHits, noMaterial);
-    } catch (const std::exception& e) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit threw: " << e.what() << std::endl;
-      }
-      return nullptr;
-    }
-
-    if (!isFit) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit FAILED" << std::endl;
-      }
-      return nullptr;
-    }
-
-    // Acceptance criterion shared by all fit modes: a converged fit with a non-positive chi2
-    // or ndf carries no fit-quality information and is not reported (it falls through to the
-    // fallback attempts of the chain instead).
-    const auto& fitted_track = attempt->GetTrack_edm4hep();
-    if (fitted_track.getChi2() <= 0 || fitted_track.getNdf() <= 0) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit produced invalid chi2/ndf" << std::endl;
-      }
-      return nullptr;
-    }
-
-    return attempt;
-  };
-
-  // One attempt of the chain: all the particle hypotheses of one hit selection, keeping the
-  // best chi2/ndf (only the first hypothesis in single-evaluation mode).
-  auto tryConfig = [&](int arcMode, bool siOnly, int thinTarget, double seedOverride, bool noMaterial,
-                       bool ransacInliers, int betaStepsOverride) -> bool {
-    winner.reset();
-    if (singleEvaluation) {
-      winner = attemptOne(arcMode, siOnly, thinTarget, seedOverride, noMaterial, ransacInliers, betaStepsOverride,
-                          particleHypotheses.front());
-      return winner != nullptr;
-    }
-
-    double winning_chi2_ndf = std::numeric_limits<double>::max();
-    for (const int pdgCode : particleHypotheses) {
-      auto result = attemptOne(arcMode, siOnly, thinTarget, seedOverride, noMaterial, ransacInliers, betaStepsOverride,
-                               pdgCode);
-      if (!result) {
-        continue;
-      }
-
-      const double chi2_ndf = result->GetTrack_edm4hep().getChi2() / result->GetTrack_edm4hep().getNdf();
-      if (chi2_ndf < winning_chi2_ndf) {
-        winning_chi2_ndf = chi2_ndf;
-        winner = std::move(result);
-      }
-    }
-    return winner != nullptr;
-  };
-
-  // Probe: a cheap first pass with few annealing steps. On success it is accepted and the
-  // track is done; on failure the full chain below runs unchanged. A track that needs more
-  // annealing steps is therefore never lost: the probe can only make the chain longer, never
-  // shorter.
-  if (probeSteps > 0 && probeSteps < Beta_steps.value()) {
-    if (showFitDiagnostics) {
-      std::cout << "GenfitTrack: probe with " << probeSteps << " beta steps" << std::endl;
-    }
-    if (!tryConfig(0, false, 0, 0., false, false, probeSteps) && showFitDiagnostics) {
-      std::cout << "GenfitTrack: probe failed, running the full attempt chain" << std::endl;
-    }
-  }
-
-  if (!winner) {
-    // Attempt chain, restored to the campaign-era (k4RecTracker 54b78e0, the fitter behind the
-    // 9500-event reference validation) order and composition: the automatic hit selection
-    // (z-based first arc for loopers, all the hits otherwise), the forced z-based first arc,
-    // the silicon-only fallback, the dominant-circle inliers, a thinned hit set, the momentum
-    // seed scan at the looper scale, fits without material effects, and the z-phi first arc as
-    // last resort. The z-phi attempt runs last on purpose: it is the one selection that can
-    // converge to a wrong hit set where a later attempt would find the right one, so it must
-    // never block the chain - it only rescues tracks every other attempt has failed on.
-    bool isSuccess = tryConfig(0, false, 0, 0., false, false, -1);
-
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying with the z-based first-arc selection." << std::endl;
-      }
-      isSuccess = tryConfig(1, false, 0, 0., false, false, -1);
-    }
-
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying with the silicon hits only." << std::endl;
-      }
-      isSuccess = tryConfig(0, true, 0, 0., false, false, -1);
-    }
-
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying with the dominant-circle inliers." << std::endl;
-      }
-      isSuccess = tryConfig(1, false, 0, 0., false, true, -1);
-    }
-
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying with a thinned hit set." << std::endl;
-      }
-      isSuccess = tryConfig(1, false, 50, 0., false, true, -1);
-    }
-
-    if (!isSuccess && RunFallback) {
-      for (const double seedP : {0.2, 0.7, 2.0}) {
-        if (showFitDiagnostics) {
-          std::cout << "GenfitTrack: fit failed, trying with a " << seedP << " GeV/c momentum seed." << std::endl;
+    // Recovery option: turn the material effects off for this fit. The step-size oscillations of
+    // the energy-loss machinery at steep material boundaries can generate non positive-definite
+    // transport noise and kill the Kalman recursion; for a first-arc fit the material budget is
+    // tiny, so a fit without material effects is an acceptable last resort. Restored on exit.
+    struct NoMaterialGuard {
+      genfit::MaterialEffects* effects;
+      bool active;
+      explicit NoMaterialGuard(bool on) : effects(genfit::MaterialEffects::getInstance()), active(on) {
+        if (active) {
+          effects->setNoEffects(true);
         }
-        isSuccess = tryConfig(1, false, 50, seedP, false, true, -1);
-        if (isSuccess) {
+      }
+      ~NoMaterialGuard() {
+        if (active) {
+          effects->setNoEffects(false);
+        }
+      }
+    } noMaterialGuard(NoMaterial);
+
+    // Process track
+    genfit::Track genfitTrack = *t.m_genfitTrack;
+    genfit::AbsTrackRep* trackRep = genfitTrack.getTrackRep(0);
+
+    try {
+
+      genfitFitter->processTrackWithRep(&genfitTrack, trackRep);
+
+    } catch (const std::exception& e) {
+
+      if (showFitDiagnostics) {
+        std::cerr << "Exception during track fitting: " << e.what() << std::endl;
+      }
+      t.m_edm4hepTrack.setChi2(-1);
+      t.m_edm4hepTrack.setNdf(-1);
+
+      t.m_trackWithFit.setChi2(-1);
+      t.m_trackWithFit.setNdf(-1);
+
+      return false;
+    }
+
+    if (genfitFitter->isTrackFitted(&genfitTrack, trackRep)) {
+
+      // The fitted hit data is collected in t.m_pendingFittedHits (class member): the caller
+      // decides the output collection via CreateFilteredHits().
+
+      // Hit Filtering based on measurement weights (if FitterType == "DAF" and FilterHits == true)
+      if (FilterHits.value() && FitterType == "DAF") {
+
+        int numPoints = genfitTrack.getNumPoints();
+        for (int idx = 0; idx < numPoints; idx++) {
+
+          // Retrieve the genfit::TrackPoint for this index and get its associated fitter information.
+          // Each TrackPoint can have one or more assigned measurements:
+          // - Planar measurements: typically 1 measurement
+          // - Drift chamber hits: typically 2 measurements (left and right positions)
+          //
+          // The loop iterates over all measurements to check their assigned weights and determine
+          // whether the hit should be accepted or discarded.
+          auto point_track = genfitTrack.getPoint(idx);
+          auto fitterInfo = point_track->getFitterInfo(trackRep);
+          genfit::KalmanFitterInfo* kfi = static_cast<genfit::KalmanFitterInfo*>(fitterInfo);
+
+          unsigned int nMeas = kfi->getNumMeasurements();
+          bool isAccepted = false;
+
+          for (unsigned int j = 0; j < nMeas; j++) {
+            genfit::MeasurementOnPlane* mop = kfi->getMeasurementOnPlane(j);
+            double weight = mop->getWeight();
+
+            // Weight threshold: 1e-5
+            // - Genfit assigns 1e-10 to measurements it discards.
+            // - Exception: when left and right hits are very close (within detector resolution),
+            //   both may get weight 0.5. In this case, we resolve the ambiguity by selecting the left hit.
+            if (weight > 1e-5) {
+              isAccepted = true;
+              break;
+            }
+          }
+
+          if (isAccepted) {
+            // Retrieving the fitted state averages the forward and backward Kalman
+            // states. This can fail for an otherwise fitted track when one point has
+            // an ill-conditioned covariance matrix. Do not let such a point abort the
+            // full event; omit it from the filtered-hit output instead.
+            genfit::MeasuredStateOnPlane measState;
+            try {
+              measState = kfi->getFittedState();
+            } catch (const std::exception& e) {
+              if (showFitDiagnostics) {
+                std::cerr << "Exception retrieving fitted hit state: " << e.what() << std::endl;
+              }
+              continue;
+            }
+
+            // Extract the 3D position of the fitted state
+            TVector3 pos = measState.getPos();
+
+            // Extract the measurement plane's orientation vectors
+            auto planeMeas = measState.getPlane();
+            auto U = planeMeas->getU(); // Plane u-direction
+            auto V = planeMeas->getV(); // Plane v-direction
+            auto O = planeMeas->getO(); // Plane origin
+
+            // Extract covariance matrix in Genfit's 6D (pos+momentum) space
+            TMatrixDSym covMatrix_cm_gev = measState.get6DCov();
+
+            // Scale the covariance matrix from cm/GeV to desired mm/GeV
+            TMatrixDSym covMatrix = covMatrix_cm_gev;
+            for (int i = 0; i < 6; ++i) {
+              for (int j = 0; j < 6; ++j) {
+                double scale = 1.0;
+                bool pos_i = (i < 3);
+                bool pos_j = (j < 3);
+                if (pos_i && pos_j)
+                  scale = 100.0; // position-position
+                else if (pos_i || pos_j)
+                  scale = 10.0; // position-momentum
+                covMatrix(i, j) *= scale;
+              }
+            }
+
+            // Extract only the 3x3 position covariance submatrix
+            TMatrixDSym covXYZ(3);
+            for (int i = 0; i < 3; i++) {
+              for (int j = 0; j < 3; j++) {
+                covXYZ(i, j) = covMatrix(i, j);
+              }
+            }
+
+            // Convert plane axes to TVector3 for error computation
+            TVector3 u(U.X(), U.Y(), U.Z());
+            TVector3 v(V.X(), V.Y(), V.Z());
+
+            // Convert plane axes to TVectorD for similarity calculation with covariance
+            TVectorD uVec(3);
+            uVec[0] = U.X();
+            uVec[1] = U.Y();
+            uVec[2] = U.Z();
+            TVectorD vVec(3);
+            vVec[0] = V.X();
+            vVec[1] = V.Y();
+            vVec[2] = V.Z();
+
+            // Compute variances along plane directions using covariance similarity
+            double var_u = covXYZ.Similarity(uVec);
+            double var_v = covXYZ.Similarity(vVec);
+
+            // Convert variance to standard deviation (errors)
+            double err_u = std::sqrt(var_u);
+            double err_v = std::sqrt(var_v);
+
+            // Identify the digi hit of this point: the measurement hitId is the 1-based
+            // position of the hit in t.m_edm4hepTrack (see CreateGenFitTrack)
+            const int hitId = point_track->getRawMeasurement(0)->getHitId();
+            const uint64_t digiCellID = t.m_edm4hepTrack.getTrackerHits(hitId - 1).getCellID();
+
+            t.m_pendingFittedHits.push_back({pos, covXYZ, err_u, err_v, u, v, digiCellID, hitId - 1});
+          }
+        }
+      }
+
+      // getFittedState() averages the forward/backward Kalman states and can throw
+      // a std::exception (e.g. an ill-conditioned covariance)
+      genfit::MeasuredStateOnPlane fittedState;
+
+      // TrackState at the first hit. The reference point is the corresponding
+      // digi-hit position; UpdateTrackState moves the fitted state to the
+      // transverse PCA with respect to that pivot.
+      edm4hep::TrackState trackStateFirstHit;
+      try {
+        fittedState = genfitTrack.getFittedState();
+        trackStateFirstHit = t.UpdateTrackState(fittedState, t.m_firstHitReferencePoint, edm4hep::TrackState::AtFirstHit);
+      } catch (const std::exception& e) {
+        if (showFitDiagnostics) {
+          std::cerr << "Exception creating TrackState at first hit: " << e.what() << std::endl;
+        }
+        t.m_edm4hepTrack.setChi2(-1);
+        t.m_edm4hepTrack.setNdf(-1);
+        t.m_trackWithFit.setChi2(-1);
+        t.m_trackWithFit.setNdf(-1);
+
+        return false;
+      }
+
+      // TrackState at the last hit, using the last digi-hit position as pivot.
+      edm4hep::TrackState trackStateLastHit;
+      try {
+        fittedState = genfitTrack.getFittedState(genfitTrack.getNumPoints() - 1);
+        trackStateLastHit = t.UpdateTrackState(fittedState, t.m_lastHitReferencePoint, edm4hep::TrackState::AtLastHit);
+      } catch (const std::exception& e) {
+        if (showFitDiagnostics) {
+          std::cerr << "Exception creating TrackState at last hit: " << e.what() << std::endl;
+        }
+        t.m_edm4hepTrack.setChi2(-1);
+        t.m_edm4hepTrack.setNdf(-1);
+        t.m_trackWithFit.setChi2(-1);
+        t.m_trackWithFit.setNdf(-1);
+
+        return false;
+      }
+
+      // TrackState at the nominal IP. t.m_vpReferencePoint is used as pivot point
+      genfit::TrackPoint* tp = genfitTrack.getPointWithFitterInfo(0);
+      auto* fi = static_cast<genfit::KalmanFitterInfo*>(tp->getFitterInfo(trackRep));
+      edm4hep::TrackState trackStateIP;
+
+      try {
+        fittedState = fi->getFittedState(true);
+        trackStateIP = t.UpdateTrackState(
+            fittedState, t.m_vpReferencePoint,
+            edm4hep::TrackState::AtIP); // N.B. trackState does not carry meaningful information for displaced tracks
+      } catch (const std::exception& e) {
+        // The point-0 state can fail on ill-conditioned measurement averages; the globally
+        // smoothed state (already used above) is a valid fallback instead of losing the track
+        try {
+          fittedState = genfitTrack.getFittedState();
+          trackStateIP = t.UpdateTrackState(fittedState, t.m_vpReferencePoint, edm4hep::TrackState::AtIP);
+        } catch (const std::exception&) {
+          if (showFitDiagnostics) {
+            std::cerr << "Exception creating TrackState at IP: " << e.what() << std::endl;
+          }
+
+          t.m_edm4hepTrack.setChi2(-1);
+          t.m_edm4hepTrack.setNdf(-1);
+          t.m_trackWithFit.setChi2(-1);
+          t.m_trackWithFit.setNdf(-1);
+
+          return false;
+        }
+      }
+
+      // The filtered hits are committed by CreateFilteredHits(): they must be created in the
+      // collection where they will live (an EDM4hep object cannot be shared between two
+      // collections), and only the caller knows that collection.
+
+      if (showFitDiagnostics) {
+
+        std::cout << "GenfitTrack    DEBUG : TrackState at IP: " << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  D0: " << trackStateIP.D0 << " mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  Z0: " << trackStateIP.Z0 << " mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  phi: " << trackStateIP.phi << " rad" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  omega: " << trackStateIP.omega << " 1/mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  tanLambda: " << trackStateIP.tanLambda << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  location: " << trackStateIP.location << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  reference point: (" << trackStateIP.referencePoint.x << ", "
+                  << trackStateIP.referencePoint.y << ", " << trackStateIP.referencePoint.z << ") mm" << std::endl;
+
+        std::cout << "\nGenfitTrack   DEBUG : TrackState at First Hit: " << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  D0: " << trackStateFirstHit.D0 << " mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  Z0: " << trackStateFirstHit.Z0 << " mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  phi: " << trackStateFirstHit.phi << " rad" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  omega: " << trackStateFirstHit.omega << " 1/mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  tanLambda: " << trackStateFirstHit.tanLambda << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  location: " << trackStateFirstHit.location << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  reference point: (" << trackStateFirstHit.referencePoint.x << ", "
+                  << trackStateFirstHit.referencePoint.y << ", " << trackStateFirstHit.referencePoint.z << ") mm"
+                  << std::endl;
+
+        std::cout << "\nGenfitTrack   DEBUG : TrackState at Last Hit: " << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  D0: " << trackStateLastHit.D0 << " mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  Z0: " << trackStateLastHit.Z0 << " mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  phi: " << trackStateLastHit.phi << " rad" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  omega: " << trackStateLastHit.omega << " 1/mm" << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  tanLambda: " << trackStateLastHit.tanLambda << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  location: " << trackStateLastHit.location << std::endl;
+        std::cout << "GenfitTrack    DEBUG :  reference point: (" << trackStateLastHit.referencePoint.x << ", "
+                  << trackStateLastHit.referencePoint.y << ", " << trackStateLastHit.referencePoint.z << ") mm\n"
+                  << std::endl;
+      }
+
+      t.m_edm4hepTrack.addToTrackStates(trackStateIP);
+      t.m_edm4hepTrack.addToTrackStates(trackStateFirstHit);
+      t.m_edm4hepTrack.addToTrackStates(trackStateLastHit);
+
+      t.m_trackWithFit.addToTrackStates(trackStateIP);
+      t.m_trackWithFit.addToTrackStates(trackStateFirstHit);
+      t.m_trackWithFit.addToTrackStates(trackStateLastHit);
+
+      t.m_edm4hepTrack.setChi2(genfitTrack.getFitStatus()->getChi2());
+      t.m_edm4hepTrack.setNdf(genfitTrack.getFitStatus()->getNdf());
+
+      t.m_trackWithFit.setChi2(genfitTrack.getFitStatus()->getChi2());
+      t.m_trackWithFit.setNdf(genfitTrack.getFitStatus()->getNdf());
+
+      return true;
+
+    } else {
+      if (showFitDiagnostics) {
+        std::cerr << "Fit not converged: chi2/ndf = " << genfitTrack.getFitStatus(trackRep)->getChi2() << "/"
+                  << genfitTrack.getFitStatus(trackRep)->getNdf() << std::endl;
+      }
+      t.m_edm4hepTrack.setChi2(-1);
+      t.m_edm4hepTrack.setNdf(-1);
+
+      t.m_trackWithFit.setChi2(-1);
+      t.m_trackWithFit.setNdf(-1);
+
+      return false;
+    }
+  };
+
+  // =========================
+  // Fit attempts: the primary attempt, then the recovery chain
+  // =========================
+  struct HitSelection {
+    int arcMode = 0;
+    bool siliconOnly = false;
+    bool circleInliers = false;
+    int thinTarget = 0;
+    double seedOverride = 0.;
+    bool noMaterial = false;
+  };
+
+  // {arcMode, siliconOnly, circleInliers, thinTarget, seedOverride, noMaterial}
+  const std::vector<std::pair<std::string, HitSelection>> attempts = {
+      {"the primary hit selection", {}},
+      {"with the z-based first-arc selection", {1, false, false, 0, 0., false}},
+      {"with the silicon hits only", {0, true, false, 0, 0., false}},
+      {"with the dominant-circle inliers", {1, false, true, 0, 0., false}},
+      {"with a thinned hit set", {1, false, true, 50, 0., false}},
+      {"with a 0.2 GeV/c momentum seed", {1, false, true, 50, 0.2, false}},
+      {"with a 0.7 GeV/c momentum seed", {1, false, true, 50, 0.7, false}},
+      {"with a 2.0 GeV/c momentum seed", {1, false, true, 50, 2.0, false}},
+      {"without material effects", {1, false, true, 0, 0., true}},
+      {"a thinned set without material effects", {1, false, true, 50, 0., true}},
+      {"with the z-phi first-arc selection (last resort)", {2, false, false, 0, 0., false}},
+  };
+  const std::size_t nAttempts = RunFallback ? attempts.size() : 1;
+
+  for (std::size_t iAttempt = 0; iAttempt < nAttempts; ++iAttempt) {
+
+    const HitSelection& selection = attempts[iAttempt].second;
+    if (showFitDiagnostics && iAttempt > 0) {
+      std::cout << "GenfitTrack: fit failed, trying " << attempts[iAttempt].first << "." << std::endl;
+    }
+
+    std::unique_ptr<GenfitTrack> winner;
+    double winning_chi2_ndf = std::numeric_limits<double>::max();
+    bool rejected = false;
+
+    for (const int pdgCode : particleHypotheses) {
+
+      auto trial = std::make_unique<GenfitTrack>(m_originalTrack, m_skipTrackOrdering, m_wireInfo, m_dcDecoder, m_fieldMap);
+      trial->m_vpReferencePoint = m_vpReferencePoint;
+      trial->m_circle = m_circle;
+      trial->m_arcMode = selection.arcMode;
+      trial->InitializeTrack(m_radiusForDisplacedTracking, m_useFirstHitAsReference, m_initializationType,
+                             m_trackStateLocation, m_initPosition, m_initMomentum, m_looperPTThreshold,
+                             selection.seedOverride, m_sigmaD0, m_sigmaPhi, m_omegaFactor, m_z0Factor,
+                             m_sigmaTanLambda);
+
+      // Hit selection: only the hits used for the fit (m_fitHits) are restricted, the output track
+      // keeps all its hits
+      auto hits = trial->m_edm4hepTrack.getTrackerHits();
+      auto& fitHits = trial->m_fitHits;
+
+      if (selection.siliconOnly) {
+        std::erase_if(fitHits, [&hits](std::size_t idx) { return !hits[idx].isA<edm4hep::TrackerHitPlane>(); });
+        if (fitHits.size() < 3) {
+          rejected = true; // fewer than 3 silicon hits: the attempt is skipped
           break;
         }
       }
+
+      if (selection.circleInliers && !trial->SelectHitsRANSACCircleXY(3.0)) {
+        rejected = true; // fewer than 8 circle inliers: the attempt is skipped
+        break;
+      }
+
+      const std::size_t n = fitHits.size();
+      const std::size_t target = static_cast<std::size_t>(std::max(selection.thinTarget, 0));
+      if (target >= 3 && n > target) {
+        std::vector<std::size_t> thinned;
+        thinned.reserve(target);
+        const std::size_t stride = (n + target - 1) / target;
+        for (std::size_t k = 0; k < n && thinned.size() < target; k += stride) {
+          thinned.push_back(fitHits[k]);
+        }
+        thinned.back() = fitHits.back(); // the last hit is always kept
+        fitHits = std::move(thinned);
+      }
+
+      if (selection.siliconOnly || target > 0) {
+        const auto firstPos = hits[fitHits.front()].getPosition();
+        const auto lastPos = hits[fitHits.back()].getPosition();
+        trial->m_firstHitReferencePoint =
+            TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
+        trial->m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
+      }
+
+      if (showFitDiagnostics) {
+        const auto init = trial->GetInitialization();
+        std::cout << "GenfitTrack: initial seed for the track fit:" << std::endl;
+        std::cout << "  Initial position [mm]: (" << init.Position.X() / dd4hep::mm << ", "
+                  << init.Position.Y() / dd4hep::mm << ", " << init.Position.Z() / dd4hep::mm << ")" << std::endl;
+        std::cout << "  Initial momentum [GeV/c]: (" << init.Momentum.X() << ", " << init.Momentum.Y() << ", "
+                  << init.Momentum.Z() << ")" << std::endl;
+        std::cout << "  Charge hypothesis: " << init.Charge << std::endl;
+        std::cout << "  Hits used for the fit: " << init.NumHits << " / " << m_originalTrack.getTrackerHits().size()
+                  << std::endl;
+        std::cout << "  Initial covariance matrix:" << std::endl;
+        init.CovMatrix.Print();
+        std::cout << std::endl;
+      }
+
+      trial->CreateGenFitTrack(pdgCode, showFitDiagnostics ? 1 : 0);
+
+      bool isFit = false;
+      try {
+        isFit = runGenfit(*trial, selection.noMaterial);
+      } catch (const std::exception& e) {
+        if (showFitDiagnostics) {
+          std::cout << "GenfitTrack: fit threw: " << e.what() << std::endl;
+        }
+      }
+
+      // Acceptance: a converged fit with a non-positive chi2 or ndf carries no fit-quality
+      // information and is not reported
+      const auto& fitted_track = trial->m_edm4hepTrack;
+      if (!isFit || fitted_track.getChi2() <= 0 || fitted_track.getNdf() <= 0) {
+        if (showFitDiagnostics) {
+          std::cout << "GenfitTrack: fit FAILED" << std::endl;
+        }
+      } else {
+        const double chi2_ndf = fitted_track.getChi2() / fitted_track.getNdf();
+        if (chi2_ndf < winning_chi2_ndf) {
+          winning_chi2_ndf = chi2_ndf;
+          winner = std::move(trial);
+        }
+      }
+
+      if (singleEvaluation) {
+        break;
+      }
     }
 
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying without material effects." << std::endl;
-      }
-      isSuccess = tryConfig(1, false, 0, 0., true, true, -1);
+    if (rejected || !winner) {
+      continue;
     }
 
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying a thinned set without material effects." << std::endl;
-      }
-      isSuccess = tryConfig(1, false, 50, 0., true, true, -1);
-    }
+    // Adopt the fitted state of the winner: this object becomes the fitted track
+    m_edm4hepTrack = winner->m_edm4hepTrack;
+    m_trackWithFit = winner->m_trackWithFit;
+    m_pendingFittedHits = std::move(winner->m_pendingFittedHits);
+    m_fitHits = winner->m_fitHits;
+    m_posInit = winner->m_posInit;
+    m_momInit = winner->m_momInit;
+    m_covInit = winner->m_covInit;
+    m_chargeHypothesis = winner->m_chargeHypothesis;
+    m_signedParticleHypothesis = winner->m_signedParticleHypothesis;
 
-    if (!isSuccess && RunFallback) {
-      if (showFitDiagnostics) {
-        std::cout << "GenfitTrack: fit failed, trying with the z-phi first-arc selection (last resort)." << std::endl;
-      }
-      isSuccess = tryConfig(2, false, 0, 0., false, false, -1);
-    }
+    return true;
   }
 
-  if (!winner) {
-    return false;
-  }
-
-  // Adopt the fitted state of the winning attempt: this object becomes the fitted track.
-  m_edm4hepTrack = winner->m_edm4hepTrack;
-  m_trackWithFit = winner->m_trackWithFit;
-  m_pendingFittedHits = std::move(winner->m_pendingFittedHits);
-  m_fitHits = winner->m_fitHits;
-  m_posInit = winner->m_posInit;
-  m_momInit = winner->m_momInit;
-  m_covInit = winner->m_covInit;
-  m_chargeHypothesis = winner->m_chargeHypothesis;
-  m_signedParticleHypothesis = winner->m_signedParticleHypothesis;
-
-  return true;
+  return false;
 }
 
 /**
@@ -2381,11 +2311,11 @@ TMatrixDSym GenfitTrack::InitialCovarianceMatrixHelixToCartesian(const TMatrixDS
  * @param C_cartesian    Covariance Matrix in cartesian-basis (cm and GeV units)
  * @param Position_cm    Inizial Position in cm
  * @param Momentum_gev   Initial Momentum in gev/c
- * @param RefPoint_cm    Reference position (e.g. IP)
+ * @param RefPoint_cm    Reference position in cm (e.g. IP)
  * @param Charge         Charge hypothesis
- * @param Bz             Bz
+ * @param Bz             Longitudinal magnetic field in T
  *
- * @return Covariance matrix in helix-basis (mm and GeV units)
+ * @return Covariance matrix in helix-basis (EDM4hep units: mm, rad, 1/mm, mm, dimensionless)
  */
 TMatrixDSym GenfitTrack::CovarianceMatrixCartesianToHelix(const TMatrixDSym& C_cartesian, // 6x6
                                                           TVector3 Position_cm, TVector3 Momentum_gev,

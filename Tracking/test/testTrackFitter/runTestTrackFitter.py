@@ -23,7 +23,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--Beta_steps",
-    default=15,
+    default=8,
     help="Number of annealing steps (if FitterType == 'DAF') [https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf]",
 )
 args = parser.parse_args()
@@ -49,6 +49,7 @@ trackFitter = GenfitTrackFitter(
 
 trackFitter.RunSingleEvaluation = True
 trackFitter.UseBrems = False
+trackFitter.MscModel = "Highland"
 
 trackFitter.BetaInit = args.Beta_init
 trackFitter.BetaFinal = args.Beta_final

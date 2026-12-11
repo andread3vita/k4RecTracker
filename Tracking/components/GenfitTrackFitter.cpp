@@ -327,7 +327,7 @@ struct GenfitTrackFitter final
       num_tracks++;
       num_tracks_event++;
 
-      // Skip unmatched tracks if the option is enabled
+      // Skip track types
       if (m_ListOfTypesToSkip.size() > 0 && std::find(m_ListOfTypesToSkip.begin(), m_ListOfTypesToSkip.end(),
                                                       track.getType()) != m_ListOfTypesToSkip.end()) {
         num_skip += 1;
@@ -344,21 +344,27 @@ struct GenfitTrackFitter final
 
       num_processed_tracks += 1;
 
-      auto track_interface = InitTrack(track, m_skipTrackOrdering, m_wire_info, m_dc_decoder, m_genfitField.get(),
-                                       m_init_position.value(), m_init_momentum.value(),
-                                       m_RadialThresholdPromptTrack.value() * dd4hep::mm, m_useFirstHitAsReference,
-                                       m_initializationType, m_trackStateLocation.value(), std::nullopt, std::nullopt,
-                                       m_looperPTThreshold.value(), 0., m_sigma_d0.value(), m_sigma_phi.value(),
-                                       m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+      // One GenfitTrack per input track
+      auto track_interface = std::make_unique<GenfitInterface::GenfitTrack>(track, m_skipTrackOrdering, m_wire_info, m_dc_decoder, m_genfitField.get());
 
-      if (ProcessTrack(*track_interface, m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final,
-                       m_Beta_steps, m_filterTrackHits, m_runFallback, m_particleHypothesis.value(),
-                       m_singleEvaluation, m_probeSteps.value())) {
-        FillOutput(*track_interface, track, FittedTracks, FittedTracksWithFilteredHits, FittedHits,
-                   m_runCalorimeterExtrapolation.value());
-      } else {
+      // Init track
+      InitTrack(*track_interface, m_init_position.value(), m_init_momentum.value(),
+                m_RadialThresholdPromptTrack.value() * dd4hep::mm, m_useFirstHitAsReference,
+                m_initializationType, m_trackStateLocation.value(), std::nullopt, std::nullopt,
+                m_looperPTThreshold.value(), 0., m_sigma_d0.value(), m_sigma_phi.value(),
+                m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+
+
+      if (track_interface->Fit(m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final, m_Beta_steps, m_filterTrackHits, m_runFallback, m_particleHypothesis.value(), m_singleEvaluation)) {
+        
+        FillOutput(*track_interface, track, FittedTracks, FittedTracksWithFilteredHits, FittedHits, m_runCalorimeterExtrapolation.value());
+
+      } 
+      else {
+        
         number_failures += 1;
         debug() << "Track " << num_tracks_event << ": fit failed for all attempts, discarding track." << endmsg;
+
       }
     }
 
@@ -437,7 +443,8 @@ private:
   Gaudi::Property<bool> m_useBrems{this, "UseBrems", false, "Include Bremsstrahlung energy loss and noise in the fit"};
 
   Gaudi::Property<std::string> m_mscModel{
-      this, "MscModel", "Highland", "Multiple-scattering model used for the material noise (genfit MSC formulas)"};
+      this, "MscModel", "Highland",
+      "Multiple-scattering model used for the material noise: 'Highland' (default) or 'GEANE'"};
   Gaudi::Property<bool> m_energyLossBetheBloch{this, "EnergyLossBetheBloch", true,
                                                "Include Bethe-Bloch energy loss in the material effects"};
   Gaudi::Property<bool> m_noiseBetheBloch{this, "NoiseBetheBloch", true,
@@ -455,12 +462,9 @@ private:
   Gaudi::Property<double> m_Beta_final{this, "BetaFinal", 0.05,
                                        "Final annealing parameter (if m_Fitter_type == 'DAF') "
                                        "[https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf]"};
-  Gaudi::Property<int> m_Beta_steps{this, "BetaSteps", 15,
+  Gaudi::Property<int> m_Beta_steps{this, "BetaSteps", 8,
                                     "Number of steps in the annealing schedule (if m_Fitter_type == 'DAF') "
                                     "[https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf]"};
-  Gaudi::Property<int> m_probeSteps{this, "ProbeSteps", 0,
-                                    "Cheap first fit attempt with this many annealing steps; on success the fit is "
-                                    "accepted, on failure the full attempt chain runs unchanged (0 disables)"};
 
   //////////////////////////
   // Track Initialization //
@@ -545,7 +549,7 @@ private:
       "If true, tracks whose fit fails on the primary hit selection are retried with the complete fallback chain "
       "(forced z-based first arc, silicon-only hits, dominant-circle inliers, a thinned hit set, the momentum-seed "
       "scan at the looper scale, fits without material effects, and the z-phi_local chain as last resort). If false, "
-      "only the cheap probe (if enabled) and the primary attempt run."};
+      "only the primary attempt runs."};
 
   Gaudi::Property<bool> m_runCalorimeterExtrapolation{
       this, "RunCalorimeterExtrapolation", true,
@@ -571,14 +575,10 @@ private:
   /////////////////
 
   /**
-   * @brief Create and initialize the GenfitTrack of one reconstructed track.
-   *
-   * The initialization configuration is recorded here and replayed by every fit attempt; the
-   * attempt chain itself runs later, in ProcessTrack(). Everything is passed explicitly.
+   * @brief Initialize the GenfitTrack
    */
-  std::unique_ptr<GenfitInterface::GenfitTrack>
-  InitTrack(const edm4hep::Track& track, bool SkipTrackOrdering, dd4hep::rec::WireTracker_info_struct* WireInfo,
-            dd4hep::DDSegmentation::BitFieldCoder* DCdecoder, GenfitInterface::GenfitField* genfitField,
+
+  void InitTrack(GenfitInterface::GenfitTrack& track, 
             std::vector<double> InitPositionVector, std::vector<double> InitMomentumVector,
             double RadiusForDisplacedTracking, bool UseFirstHitAsReference, int InitializationType,
             std::optional<int> TrackStateLocation, std::optional<TVector3> Init_position,
@@ -586,44 +586,17 @@ private:
             std::optional<double> sigma_d0, std::optional<double> sigma_phi, std::optional<double> sigma_omega,
             std::optional<double> sigma_z0, std::optional<double> sigma_tanLambda) const {
 
-    // One GenfitTrack per input track: the initialization configuration is set here.
-    auto track_interface = std::make_unique<GenfitInterface::GenfitTrack>(track, SkipTrackOrdering, WireInfo,
-                                                                          DCdecoder, genfitField);
 
     // Seed position and momentum for the initialization: explicit values win, otherwise they
     // are converted from the raw vectors (mm and GeV/c), like the component properties are.
-    const TVector3 seedPosition =
-        Init_position.has_value() ? Init_position.value()
-                                  : TVector3(InitPositionVector[0] * dd4hep::mm, InitPositionVector[1] * dd4hep::mm,
-                                             InitPositionVector[2] * dd4hep::mm);
-    const TVector3 seedMomentum = Init_momentum.has_value()
-                                      ? Init_momentum.value()
-                                      : TVector3(InitMomentumVector[0], InitMomentumVector[1], InitMomentumVector[2]);
+    const TVector3 seedPosition = Init_position.has_value() ? Init_position.value() : TVector3(InitPositionVector[0] * dd4hep::mm, InitPositionVector[1] * dd4hep::mm, InitPositionVector[2] * dd4hep::mm);
+    const TVector3 seedMomentum = Init_momentum.has_value() ? Init_momentum.value() : TVector3(InitMomentumVector[0], InitMomentumVector[1], InitMomentumVector[2]);
 
-    track_interface->InitializeTrack(RadiusForDisplacedTracking, UseFirstHitAsReference, InitializationType,
+    track.InitializeTrack(RadiusForDisplacedTracking, UseFirstHitAsReference, InitializationType,
                                      TrackStateLocation, seedPosition, seedMomentum, LooperPTThreshold,
                                      MomentumSeedOverride, sigma_d0, sigma_phi, sigma_omega, sigma_z0,
                                      sigma_tanLambda);
 
-    return track_interface;
-  }
-
-  /**
-   * @brief Fit one initialized track.
-   *
-   * The whole fit attempt chain (probe, primary attempt and the complete fallback chain over
-   * the particle hypotheses) runs inside GenfitTrack::Fit().
-   *
-   * @return true if the fit succeeded (the caller then saves the track), false if the track
-   *         must be discarded.
-   */
-  bool ProcessTrack(GenfitInterface::GenfitTrack& track_interface, std::string FitterType, int debug_lvl,
-                    std::optional<double> Beta_init, std::optional<double> Beta_final, std::optional<int> Beta_steps,
-                    std::optional<bool> FilterHits, bool RunFallback, const std::vector<int>& particleHypotheses,
-                    bool singleEvaluation, int probeSteps) const {
-
-    return track_interface.Fit(FitterType, debug_lvl, Beta_init, Beta_final, Beta_steps, FilterHits, RunFallback,
-                               particleHypotheses, singleEvaluation, probeSteps);
   }
 
   /**

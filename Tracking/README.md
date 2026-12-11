@@ -94,7 +94,7 @@ To proceed, you need to clone [this repository](https://github.com/andread3vita/
 The algorithm performs a full track fit including:
 
 - Magnetic field propagation
-- Material effects handling
+- Material effects handling (multiple scattering with the `Highland` model by default, configurable via `MscModel`)
 - Drift chamber and planar measurement support
 
 It outputs a new edm4hep::TrackCollection containing fitted tracks with updated track states and fit quality information.
