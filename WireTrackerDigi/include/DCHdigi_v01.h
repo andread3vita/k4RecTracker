@@ -61,6 +61,7 @@
 #include "detectorCommon/WireTracker_info.h"
 
 // STL
+#include <fstream>
 #include <random>
 #include <string>
 
