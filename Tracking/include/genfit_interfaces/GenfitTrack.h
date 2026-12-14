@@ -149,12 +149,15 @@ public:
 private:
 
   void CreateGenFitTrack(int particle_hypotesis, int debug_lvl);
+  bool FitCore(const std::string& FitterType, int debug_lvl, std::optional<double> Beta_init,
+               std::optional<double> Beta_final, std::optional<int> Beta_steps, std::optional<bool> FilterHits,
+               bool NoMaterial);
 
   void CheckInitialization();
 
   void OrderHits(const edm4hep::Track& track, bool skipTrackOrdering);
   void OrderLoopersByTrajectory(double pTThresholdGeV);
-  void SelectFirstArcHitsZPhiLocal();
+  void SelectFirstArcHitsPhiLocal();
   void SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double RadiusForDisplacedTracking);
   bool SelectHitsRANSACCircleXY(double toleranceMm);
 

@@ -548,7 +548,7 @@ private:
       this, "RunFallback", true,
       "If true, tracks whose fit fails on the primary hit selection are retried with the complete fallback chain "
       "(forced z-based first arc, silicon-only hits, dominant-circle inliers, a thinned hit set, the momentum-seed "
-      "scan at the looper scale, fits without material effects, and the z-phi_local chain as last resort). If false, "
+      "scan at the looper scale, fits without material effects, and the phi_local chain as last resort). If false, "
       "only the primary attempt runs."};
 
   Gaudi::Property<bool> m_runCalorimeterExtrapolation{
