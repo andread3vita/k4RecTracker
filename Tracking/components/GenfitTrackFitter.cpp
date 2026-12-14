@@ -345,26 +345,26 @@ struct GenfitTrackFitter final
       num_processed_tracks += 1;
 
       // One GenfitTrack per input track
-      auto track_interface = std::make_unique<GenfitInterface::GenfitTrack>(track, m_skipTrackOrdering, m_wire_info, m_dc_decoder, m_genfitField.get());
+      auto track_interface = std::make_unique<GenfitInterface::GenfitTrack>(track, m_skipTrackOrdering, m_wire_info,
+                                                                            m_dc_decoder, m_genfitField.get());
 
       // Init track
       InitTrack(*track_interface, m_init_position.value(), m_init_momentum.value(),
-                m_RadialThresholdPromptTrack.value() * dd4hep::mm, m_useFirstHitAsReference,
-                m_initializationType, m_trackStateLocation.value(), std::nullopt, std::nullopt,
-                m_looperPTThreshold.value(), 0., m_sigma_d0.value(), m_sigma_phi.value(),
-                m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+                m_RadialThresholdPromptTrack.value() * dd4hep::mm, m_useFirstHitAsReference, m_initializationType,
+                m_trackStateLocation.value(), std::nullopt, std::nullopt, m_looperPTThreshold.value(), 0.,
+                m_sigma_d0.value(), m_sigma_phi.value(), m_omega_factor.value(), m_z0_factor.value(),
+                m_sigma_tanLambda.value());
 
+      if (track_interface->Fit(m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final, m_Beta_steps,
+                               m_filterTrackHits, m_runFallback, m_particleHypothesis.value(), m_singleEvaluation)) {
 
-      if (track_interface->Fit(m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final, m_Beta_steps, m_filterTrackHits, m_runFallback, m_particleHypothesis.value(), m_singleEvaluation)) {
-        
-        FillOutput(*track_interface, track, FittedTracks, FittedTracksWithFilteredHits, FittedHits, m_runCalorimeterExtrapolation.value());
+        FillOutput(*track_interface, track, FittedTracks, FittedTracksWithFilteredHits, FittedHits,
+                   m_runCalorimeterExtrapolation.value());
 
-      } 
-      else {
-        
+      } else {
+
         number_failures += 1;
         debug() << "Track " << num_tracks_event << ": fit failed for all attempts, discarding track." << endmsg;
-
       }
     }
 
@@ -578,25 +578,26 @@ private:
    * @brief Initialize the GenfitTrack
    */
 
-  void InitTrack(GenfitInterface::GenfitTrack& track, 
-            std::vector<double> InitPositionVector, std::vector<double> InitMomentumVector,
-            double RadiusForDisplacedTracking, bool UseFirstHitAsReference, int InitializationType,
-            std::optional<int> TrackStateLocation, std::optional<TVector3> Init_position,
-            std::optional<TVector3> Init_momentum, double LooperPTThreshold, double MomentumSeedOverride,
-            std::optional<double> sigma_d0, std::optional<double> sigma_phi, std::optional<double> sigma_omega,
-            std::optional<double> sigma_z0, std::optional<double> sigma_tanLambda) const {
-
+  void InitTrack(GenfitInterface::GenfitTrack& track, std::vector<double> InitPositionVector,
+                 std::vector<double> InitMomentumVector, double RadiusForDisplacedTracking, bool UseFirstHitAsReference,
+                 int InitializationType, std::optional<int> TrackStateLocation, std::optional<TVector3> Init_position,
+                 std::optional<TVector3> Init_momentum, double LooperPTThreshold, double MomentumSeedOverride,
+                 std::optional<double> sigma_d0, std::optional<double> sigma_phi, std::optional<double> sigma_omega,
+                 std::optional<double> sigma_z0, std::optional<double> sigma_tanLambda) const {
 
     // Seed position and momentum for the initialization: explicit values win, otherwise they
     // are converted from the raw vectors (mm and GeV/c), like the component properties are.
-    const TVector3 seedPosition = Init_position.has_value() ? Init_position.value() : TVector3(InitPositionVector[0] * dd4hep::mm, InitPositionVector[1] * dd4hep::mm, InitPositionVector[2] * dd4hep::mm);
-    const TVector3 seedMomentum = Init_momentum.has_value() ? Init_momentum.value() : TVector3(InitMomentumVector[0], InitMomentumVector[1], InitMomentumVector[2]);
+    const TVector3 seedPosition = Init_position.has_value()
+                                      ? Init_position.value()
+                                      : TVector3(InitPositionVector[0] * dd4hep::mm, InitPositionVector[1] * dd4hep::mm,
+                                                 InitPositionVector[2] * dd4hep::mm);
+    const TVector3 seedMomentum = Init_momentum.has_value()
+                                      ? Init_momentum.value()
+                                      : TVector3(InitMomentumVector[0], InitMomentumVector[1], InitMomentumVector[2]);
 
-    track.InitializeTrack(RadiusForDisplacedTracking, UseFirstHitAsReference, InitializationType,
-                                     TrackStateLocation, seedPosition, seedMomentum, LooperPTThreshold,
-                                     MomentumSeedOverride, sigma_d0, sigma_phi, sigma_omega, sigma_z0,
-                                     sigma_tanLambda);
-
+    track.InitializeTrack(RadiusForDisplacedTracking, UseFirstHitAsReference, InitializationType, TrackStateLocation,
+                          seedPosition, seedMomentum, LooperPTThreshold, MomentumSeedOverride, sigma_d0, sigma_phi,
+                          sigma_omega, sigma_z0, sigma_tanLambda);
   }
 
   /**

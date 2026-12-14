@@ -20,8 +20,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <numeric>
 #include <numbers>
+#include <numeric>
 
 #include "GenfitTrack.h"
 
@@ -205,20 +205,19 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
   }
 
   // Group trajectory hits into radial bands, from the outermost to the innermost turn.
-  constexpr double kRTol = 5.0; // [mm] -> tolerance to establish if a set of hits is part of the same turn 
+  constexpr double kRTol = 5.0; // [mm] -> tolerance to establish if a set of hits is part of the same turn
 
   // Sort hit indices by decreasing radius.
   std::vector<std::size_t> byRadius(N);
   std::iota(byRadius.begin(), byRadius.end(), 0);
 
-  std::ranges::sort(byRadius, [&r_val](auto a, auto b) {return r_val[a] > r_val[b];});
+  std::ranges::sort(byRadius, [&r_val](auto a, auto b) { return r_val[a] > r_val[b]; });
 
   // Build radial bands.
   std::vector<std::vector<std::size_t>> bands;
 
   for (const auto idx : byRadius) {
-    const bool newBand = bands.empty() ||
-                        std::abs(r_val[bands.back().front()] - r_val[idx]) > kRTol;
+    const bool newBand = bands.empty() || std::abs(r_val[bands.back().front()] - r_val[idx]) > kRTol;
 
     if (newBand) {
       bands.emplace_back();
@@ -227,11 +226,9 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
     bands.back().push_back(idx);
   }
 
-  
   // One candidate sequence per rotation sense: turn by turn (outermost first),
   // within one turn by increasing angle in the given sense.
   auto build = [&](double dir) {
-
     std::vector<std::size_t> seq;
     seq.reserve(N);
 
@@ -253,17 +250,13 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
           // First turn: hit closest to the reference point.
           const auto p = hits[rest[k]].getPosition();
 
-          d = (TVector3(p.x * dd4hep::mm,
-                        p.y * dd4hep::mm,
-                        p.z * dd4hep::mm) -
-              m_vpReferencePoint).Mag();
+          d = (TVector3(p.x * dd4hep::mm, p.y * dd4hep::mm, p.z * dd4hep::mm) - m_vpReferencePoint).Mag();
 
         } else {
 
           // Subsequent turns: hit closest in angle to the previous turn's exit.
           const double dPhi = phi_val[rest[k]] - prevPhi;
           d = std::abs(dPhi - 2. * std::numbers::pi * std::round(dPhi / (2. * std::numbers::pi)));
-
         }
 
         if (d < bestD) {
@@ -318,7 +311,6 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
   };
 
   auto score = [&](const std::vector<std::size_t>& seq) {
-
     double s = 0.;
 
     for (std::size_t k = 1; k < seq.size(); ++k) {
@@ -343,36 +335,30 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
     return s;
   };
 
-
   const auto seqPos = build(1.);
   const auto seqNeg = build(-1.);
   const double sPos = score(seqPos), sNeg = score(seqNeg);
 
   const std::vector<std::size_t>* chosen = nullptr;
-  if (sPos != sNeg) 
-  {
+  if (sPos != sNeg) {
 
     chosen = (sNeg > sPos) ? &seqNeg : &seqPos;
 
-  } 
-  else 
-  {
+  } else {
 
     // if sPos == sNeg, verify the radial trend because spirals shrink (energy loss)
-    double tPos = 0.; 
-    double tNeg = 0.; 
+    double tPos = 0.;
+    double tNeg = 0.;
 
     for (std::size_t k = 1; k < seqPos.size(); ++k) {
 
       tPos += r_val[seqPos[k - 1]] - r_val[seqPos[k]];
       tNeg += r_val[seqNeg[k - 1]] - r_val[seqNeg[k]];
-
     }
 
     if (tPos != tNeg) {
       chosen = (tNeg > tPos) ? &seqNeg : &seqPos;
     }
-    
   }
   if (chosen == nullptr) {
     return; // ambiguous: keep the distance order
@@ -395,7 +381,9 @@ void GenfitTrack::OrderLoopersByTrajectory(double pTThresholdGeV) {
       ++shrink;
     }
   }
-  if (steps == 0 || smooth * 100 < 90 * steps || shrink * 100 < 75 * steps) { return; }
+  if (steps == 0 || smooth * 100 < 90 * steps || shrink * 100 < 75 * steps) {
+    return;
+  }
 
   const std::vector<std::size_t>& seq = *chosen;
 
@@ -744,7 +732,6 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
     m_covInit = ComputeInitialCovarianceMatrix(Bz, m_chargeHypothesis, sigma_d0, sigma_phi, omega_factor, z0_factor,
                                                sigma_tanLambda);
   }
-
 }
 
 /**
@@ -898,9 +885,7 @@ void GenfitTrack::SelectFirstArcHitsPhiLocal() {
   const auto arcLast = hits[m_fitHits.back()].getPosition();
   m_firstHitReferencePoint = TVector3(arcFirst.x * dd4hep::mm, arcFirst.y * dd4hep::mm, arcFirst.z * dd4hep::mm);
   m_lastHitReferencePoint = TVector3(arcLast.x * dd4hep::mm, arcLast.y * dd4hep::mm, arcLast.z * dd4hep::mm);
-
 }
-
 
 /**
  * @brief z-based first-arc hit selection (the pre-phi-local arc identification).
@@ -964,9 +949,7 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
       std::vector<std::size_t> zSorted(N);
       std::iota(zSorted.begin(), zSorted.end(), std::size_t{0});
 
-      std::ranges::stable_sort(zSorted, [&z_val](std::size_t i, std::size_t j) {
-        return z_val[i] < z_val[j];
-      });
+      std::ranges::stable_sort(zSorted, [&z_val](std::size_t i, std::size_t j) { return z_val[i] < z_val[j]; });
 
       // Local radius of curvature at the two z ends, from the first/last hits along z
       const std::size_t K = std::min<std::size_t>(5, N / 2);
@@ -987,7 +970,7 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
         rhoLow = FastCircleFit(ptsLow).rho();
         rhoHigh = FastCircleFit(ptsHigh).rho();
       }
-      
+
       // The first hit is the one that correspond to the greater rho
       zVertex = (rhoLow >= rhoHigh) ? z_val[zSorted[0]] : z_val[zSorted[N - 1]];
     }
@@ -1002,7 +985,7 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
   // Looper gate: pT [GeV/c] = 0.3 * Bz [T] * rho [m], with rho from the fitted circle
   const auto refPos = hits[zOrder[0]].getPosition();
   const double Bz = m_fieldMap->getBz(TVector3(refPos.x * dd4hep::mm, refPos.y * dd4hep::mm, refPos.z * dd4hep::mm)) /
-                    (dd4hep::tesla / dd4hep::kilogauss); // From kilogauss to Tesla
+                    (dd4hep::tesla / dd4hep::kilogauss);           // From kilogauss to Tesla
   const double pTEst = std::abs(0.3 * Bz * circle.rho()) / 1000.0; // 1000 converts mm to m
   if (!force && pTEst >= pTThresholdGeV) {
     return; // not a looper: fit all the hits
@@ -1070,7 +1053,6 @@ void GenfitTrack::SelectFirstArcHitsZ(bool force, double pTThresholdGeV, double 
   m_firstHitReferencePoint = TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
   m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
 }
-
 
 /**
  * @brief Restrict the hits used for the fit to the inliers of a robust (RANSAC) circle fit,
@@ -1611,7 +1593,7 @@ bool GenfitTrack::FitCore(const std::string& FitterType, int debug_lvl, std::opt
 
   genfitFitter->setDebugLvl(showFitterDiagnostics ? 1 : 0);
 
-  // Recovery option: turn the material effects off for this fit. 
+  // Recovery option: turn the material effects off for this fit.
   struct NoMaterialGuard {
     genfit::MaterialEffects* effects;
     bool active;
@@ -1903,7 +1885,6 @@ bool GenfitTrack::FitCore(const std::string& FitterType, int debug_lvl, std::opt
   }
 }
 
-
 /**
  * @brief Fit the track: the primary attempt and, if it fails and `RunFallback` is set, the
  *        recovery chain.
@@ -2032,7 +2013,8 @@ bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<doubl
 
     for (const int pdgCode : particleHypotheses) {
 
-      auto trial = std::make_unique<GenfitTrack>(m_originalTrack, m_skipTrackOrdering, m_wireInfo, m_dcDecoder, m_fieldMap);
+      auto trial =
+          std::make_unique<GenfitTrack>(m_originalTrack, m_skipTrackOrdering, m_wireInfo, m_dcDecoder, m_fieldMap);
       trial->m_vpReferencePoint = m_vpReferencePoint;
       trial->m_circle = m_circle;
       trial->m_arcMode = selection.arcMode;
@@ -2077,7 +2059,8 @@ bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<doubl
         const auto lastPos = hits[fitHits.back()].getPosition();
         trial->m_firstHitReferencePoint =
             TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
-        trial->m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
+        trial->m_lastHitReferencePoint =
+            TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
       }
 
       if (showFitDiagnostics) {
@@ -2099,7 +2082,8 @@ bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<doubl
 
       bool isFit = false;
       try {
-        isFit = trial->FitCore(FitterType, debug_lvl, Beta_init, Beta_final, Beta_steps, FilterHits, selection.noMaterial);
+        isFit =
+            trial->FitCore(FitterType, debug_lvl, Beta_init, Beta_final, Beta_steps, FilterHits, selection.noMaterial);
       } catch (const std::exception& e) {
         if (showFitDiagnostics) {
           std::cout << "GenfitTrack: fit threw: " << e.what() << std::endl;

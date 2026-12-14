@@ -147,7 +147,6 @@ public:
   };
 
 private:
-
   void CreateGenFitTrack(int particle_hypotesis, int debug_lvl);
   bool FitCore(const std::string& FitterType, int debug_lvl, std::optional<double> Beta_init,
                std::optional<double> Beta_final, std::optional<int> Beta_steps, std::optional<bool> FilterHits,
@@ -197,19 +196,19 @@ private:
   int m_arcMode = 0;
 
   // InitializeTrack() configuration, replayed by every fit attempt of Fit()
-  double m_radiusForDisplacedTracking = 0.;     // [cm]
+  double m_radiusForDisplacedTracking = 0.; // [cm]
   bool m_useFirstHitAsReference = false;
   int m_initializationType = 1;
-  std::optional<int> m_trackStateLocation;     // edm4hep::TrackState location (no unit)
-  std::optional<TVector3> m_initPosition;      // [cm]
-  std::optional<TVector3> m_initMomentum;      // [GeV/c]
-  double m_looperPTThreshold = 0.;             // [GeV/c]
-  std::optional<double> m_sigmaD0;             // [mm]
-  std::optional<double> m_sigmaPhi;            // [rad]
-  std::optional<double> m_omegaFactor;         // dimensionless (relative to |omega|)
-  std::optional<double> m_z0Factor;            // dimensionless (relative to |z_seed - z_ref|)
-  std::optional<double> m_sigmaTanLambda;      // dimensionless
-  
+  std::optional<int> m_trackStateLocation; // edm4hep::TrackState location (no unit)
+  std::optional<TVector3> m_initPosition;  // [cm]
+  std::optional<TVector3> m_initMomentum;  // [GeV/c]
+  double m_looperPTThreshold = 0.;         // [GeV/c]
+  std::optional<double> m_sigmaD0;         // [mm]
+  std::optional<double> m_sigmaPhi;        // [rad]
+  std::optional<double> m_omegaFactor;     // dimensionless (relative to |omega|)
+  std::optional<double> m_z0Factor;        // dimensionless (relative to |z_seed - z_ref|)
+  std::optional<double> m_sigmaTanLambda;  // dimensionless
+
   bool m_skipTrackOrdering = false;
 
   edm4hep::Track m_originalTrack;
