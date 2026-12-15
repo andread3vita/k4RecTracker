@@ -135,14 +135,11 @@ struct GenfitTrackFitter final
     if (m_useBrems) {
       genfit::MaterialEffects::getInstance()->setEnergyLossBrems(true);
       genfit::MaterialEffects::getInstance()->setNoiseBrems(true);
+      genfit::MaterialEffects::getInstance()->setMscModel("Highland");
     } else {
       genfit::MaterialEffects::getInstance()->setEnergyLossBrems(false);
       genfit::MaterialEffects::getInstance()->setNoiseBrems(false);
     }
-    genfit::MaterialEffects::getInstance()->setMscModel(m_mscModel.value());
-    genfit::MaterialEffects::getInstance()->setEnergyLossBetheBloch(m_energyLossBetheBloch.value());
-    genfit::MaterialEffects::getInstance()->setNoiseBetheBloch(m_noiseBetheBloch.value());
-    genfit::MaterialEffects::getInstance()->setNoiseCoulomb(m_noiseCoulomb.value());
 
     int debug_lvl_material = 0;
     if (m_printoutLevel == uint(MSG::VERBOSE)) {
@@ -308,6 +305,10 @@ struct GenfitTrackFitter final
   // GenFit and ROOT geometry navigation use process-global mutable state.
   // Do not allow the scheduler to execute this algorithm concurrently for
   // different events.
+  // If changing to multi-threaded be careful with side effects when
+  // resetting the TGeoManager, that will apply globally. In addition
+  // dereferencing gGeoManager->GetListOfNavigators() may crash
+  // for any thread that is not the one that initialized the geometry
   bool isReEntrant() const override { return false; }
 
   std::tuple<edm4hep::TrackCollection, edm4hep::TrackCollection, edm4hep::TrackerHitPlaneCollection>
@@ -327,7 +328,7 @@ struct GenfitTrackFitter final
       num_tracks++;
       num_tracks_event++;
 
-      // Skip track types
+      // Skip unmatched tracks if the option is enabled
       if (m_ListOfTypesToSkip.size() > 0 && std::find(m_ListOfTypesToSkip.begin(), m_ListOfTypesToSkip.end(),
                                                       track.getType()) != m_ListOfTypesToSkip.end()) {
         num_skip += 1;
@@ -356,7 +357,8 @@ struct GenfitTrackFitter final
                 m_sigma_tanLambda.value());
 
       if (track_interface->Fit(m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final, m_Beta_steps,
-                               m_filterTrackHits, m_runFallback, m_particleHypothesis.value(), m_singleEvaluation)) {
+                               m_filterTrackHits, m_runFallback, m_particleHypothesis.value(), m_singleEvaluation,
+                               m_maxChi2Ndf.value())) {
 
         FillOutput(*track_interface, track, FittedTracks, FittedTracksWithFilteredHits, FittedHits,
                    m_runCalorimeterExtrapolation.value());
@@ -442,16 +444,6 @@ private:
 
   Gaudi::Property<bool> m_useBrems{this, "UseBrems", false, "Include Bremsstrahlung energy loss and noise in the fit"};
 
-  Gaudi::Property<std::string> m_mscModel{
-      this, "MscModel", "Highland",
-      "Multiple-scattering model used for the material noise: 'Highland' (default) or 'GEANE'"};
-  Gaudi::Property<bool> m_energyLossBetheBloch{this, "EnergyLossBetheBloch", true,
-                                               "Include Bethe-Bloch energy loss in the material effects"};
-  Gaudi::Property<bool> m_noiseBetheBloch{this, "NoiseBetheBloch", true,
-                                          "Include Bethe-Bloch energy-loss noise in the material effects"};
-  Gaudi::Property<bool> m_noiseCoulomb{this, "NoiseCoulomb", true,
-                                       "Include multiple-scattering (Coulomb) noise in the material effects"};
-
   Gaudi::Property<std::string> m_Fitter_type{
       this, "FitterType", "DAF",
       "Fitter type to use [https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf]: 'DAF', 'KALMAN', "
@@ -462,7 +454,7 @@ private:
   Gaudi::Property<double> m_Beta_final{this, "BetaFinal", 0.05,
                                        "Final annealing parameter (if m_Fitter_type == 'DAF') "
                                        "[https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf]"};
-  Gaudi::Property<int> m_Beta_steps{this, "BetaSteps", 8,
+  Gaudi::Property<int> m_Beta_steps{this, "BetaSteps", 15,
                                     "Number of steps in the annealing schedule (if m_Fitter_type == 'DAF') "
                                     "[https://indico.cern.ch/event/258092/papers/1588579/files/4253-genfit.pdf]"};
 
@@ -543,6 +535,11 @@ private:
       "Filter track hits after fitting based on their quality (weights assigned by the fitter). "
       "This also resolves the left/right ambiguity in drift chamber hits: only the hit with the higher weight is "
       "considered."};
+
+  Gaudi::Property<double> m_maxChi2Ndf{
+      this, "MaxChi2Ndf", 20.,
+      "Maximum chi2/ndf of an accepted fit: a fit attempt above this value counts as failed (the next attempt of the "
+      "fallback chain is tried). A value <= 0 disables the cut."};
 
   Gaudi::Property<bool> m_runFallback{
       this, "RunFallback", true,

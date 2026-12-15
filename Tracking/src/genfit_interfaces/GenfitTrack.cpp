@@ -581,6 +581,45 @@ void GenfitTrack::InitializeTrack(double RadiusForDisplacedTracking, bool UseFir
     SelectFirstArcHitsZ(false, LooperPTThreshold, RadiusForDisplacedTracking);
   }
 
+  // Hit restrictions of the recovery attempts of Fit(). They are applied before the seed, so
+  // that the seed, its direction and the reference point describe the hits that are fitted.
+  // Only m_fitHits is restricted: the output track keeps all its hits. If a restriction leaves
+  // too few hits, m_fitHits is emptied and the track is not seeded.
+  auto trackHits = m_edm4hepTrack.getTrackerHits();
+
+  if (m_siliconOnly) {
+    std::erase_if(m_fitHits, [&trackHits](std::size_t idx) { return !trackHits[idx].isA<edm4hep::TrackerHitPlane>(); });
+    if (m_fitHits.size() < 3) {
+      m_fitHits.clear();
+      return;
+    }
+  }
+
+  if (m_circleInliers && !SelectHitsRANSACCircleXY(3.0)) {
+    m_fitHits.clear(); // fewer than 8 circle inliers
+    return;
+  }
+
+  const std::size_t nFitHits = m_fitHits.size();
+  const std::size_t target = static_cast<std::size_t>(std::max(m_thinTarget, 0));
+  if (target >= 3 && nFitHits > target) {
+    std::vector<std::size_t> thinned;
+    thinned.reserve(target);
+    const std::size_t stride = (nFitHits + target - 1) / target;
+    for (std::size_t k = 0; k < nFitHits && thinned.size() < target; k += stride) {
+      thinned.push_back(m_fitHits[k]);
+    }
+    thinned.back() = m_fitHits.back(); // the last hit is always kept
+    m_fitHits = std::move(thinned);
+  }
+
+  if (m_siliconOnly || target > 0) {
+    const auto firstPos = trackHits[m_fitHits.front()].getPosition();
+    const auto lastPos = trackHits[m_fitHits.back()].getPosition();
+    m_firstHitReferencePoint = TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
+    m_lastHitReferencePoint = TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
+  }
+
   // =========================
   // Initialization strategies
   // =========================
@@ -1294,10 +1333,13 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  *       from the tangent direction.
  *
  * - Reconstructs the longitudinal momentum (pZ):
- *     - Converts each hit into (R, z), where R is the radial distance
- *       from the reference point.
+ *     - Converts each hit into (s, z), where s is the signed arc length in the
+ *       transverse plane from the PCA to the hit, along the direction of motion
+ *       (the angle around the circle center accumulated hit by hit, times the
+ *       circle radius). Unlike the straight distance from the reference point,
+ *       s keeps growing over a full turn of a looper.
  *     - Performs a linear regression:
- *           z = a * R + b
+ *           z = a * s + b
  *     - Computes:
  *           pZ = a * pT
  *     - Handles degenerate cases (small denominator) by setting pZ = 0.
@@ -1331,29 +1373,16 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParameters(double B
     throw std::runtime_error("Not enough hits to compute initial parameters");
   }
 
-  // XY + RZ projection
+  // XY projection for the circle fit, z for the linear fit
   std::vector<Point2D_xy> points_xy;
   points_xy.reserve(N);
-
-  double sumR = 0.0, sumZ = 0.0, sumRZ = 0.0, sumR2 = 0.0;
+  std::vector<double> points_z;
+  points_z.reserve(N);
 
   for (const std::size_t idx : m_fitHits) {
-
     const auto p = hits[idx].getPosition();
-
-    // XY for circle fit
     points_xy.emplace_back(p.x, p.y);
-
-    // RZ for linear fit
-    const double dx = p.x - referencePoint_xy.x;
-    const double dy = p.y - referencePoint_xy.y;
-    const double R = std::sqrt(dx * dx + dy * dy);
-    const double Z = p.z;
-
-    sumR += R;
-    sumZ += Z;
-    sumRZ += R * Z;
-    sumR2 += R * R;
+    points_z.push_back(p.z);
   }
 
   // Circle fit (XY): if all the hits are used, the circle of all the hits computed by
@@ -1361,21 +1390,59 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParameters(double B
   const FastCircleFit circle = (N == hits.size()) ? *m_circle : FastCircleFit(points_xy);
 
   Point2D_xy closestPoint = circle.closestPointTo(referencePoint_xy);
-  Point2D_xy tangent_xy = circle.tangentAtPCA(closestPoint, points_xy[1]);
+
+  // Direction of motion along the circle: the sign of the net angle turned around the circle
+  // center along the ordered fit hits. Taking it from the whole sequence, and not from the
+  // first two hits only, makes it robust against a misplaced hit at the start of the sequence
+  // (e.g. a drift chamber hit sorted among the silicon hits by its smeared z along the wire).
+  double turnedAngle = 0.;
+  for (std::size_t i = 1; i < N; ++i) {
+    const double ax = points_xy[i - 1].x - circle.x0(), ay = points_xy[i - 1].y - circle.y0();
+    const double bx = points_xy[i].x - circle.x0(), by = points_xy[i].y - circle.y0();
+    turnedAngle += std::atan2(ax * by - ay * bx, ax * bx + ay * by);
+  }
+  const double radialX = closestPoint.x - circle.x0(), radialY = closestPoint.y - circle.y0();
+  const double radialNorm = std::sqrt(radialY * radialY + radialX * radialX);
+  Point2D_xy tangent_xy{0., 0.};
+  if (radialNorm > 0.) {
+    // counterclockwise motion for a positive turned angle
+    tangent_xy = (turnedAngle > 0.) ? Point2D_xy{-radialY / radialNorm, radialX / radialNorm}
+                                    : Point2D_xy{radialY / radialNorm, -radialX / radialNorm};
+  }
 
   double rho = circle.rho();
   double init_pT = std::abs(rho * 0.3 * Bz) / 1000.0; // 1000 is used to convert from m to mm
   TVector3 init_mom(tangent_xy.x * init_pT, tangent_xy.y * init_pT, 0.0);
 
-  //  Z fit (linear R-Z)
-  double denominator = N * sumR2 - sumR * sumR;
+  //  Z fit (linear s-Z): s is the signed arc length from the PCA to each hit along the direction
+  // of motion, so that b is the z at the PCA and a = dz/ds = pZ / pT
+  const double motionSign = (turnedAngle > 0.) ? 1. : -1.;
+  double sumS = 0.0, sumZ = 0.0, sumSZ = 0.0, sumS2 = 0.0;
+  double angleFromPCA = 0.;
+  double previousX = radialX, previousY = radialY;
+  for (std::size_t i = 0; i < N; ++i) {
+    const double currentX = points_xy[i].x - circle.x0(), currentY = points_xy[i].y - circle.y0();
+    angleFromPCA += std::atan2(previousX * currentY - previousY * currentX, previousX * currentX + previousY * currentY);
+    previousX = currentX;
+    previousY = currentY;
+
+    const double S = motionSign * angleFromPCA * std::abs(rho);
+    const double Z = points_z[i];
+
+    sumS += S;
+    sumZ += Z;
+    sumSZ += S * Z;
+    sumS2 += S * S;
+  }
+
+  double denominator = N * sumS2 - sumS * sumS;
 
   double a = 0.0;
   double b = 0.0;
 
-  if (std::abs(denominator) > 1e-12 * (N * sumR2)) {
-    a = (N * sumRZ - sumR * sumZ) / denominator;
-    b = (sumZ - a * sumR) / N;
+  if (std::abs(denominator) > 1e-12 * (N * sumS2)) {
+    a = (N * sumSZ - sumS * sumZ) / denominator;
+    b = (sumZ - a * sumS) / N;
   } else {
     a = 0.0;
     b = sumZ / N;
@@ -1923,10 +1990,13 @@ bool GenfitTrack::FitCore(const std::string& FitterType, int debug_lvl, std::opt
  * Within one attempt, each particle hypothesis is fitted on a fresh instance built from the
  * input track (same hit ordering) and initialized with the configuration recorded by
  * InitializeTrack(), so that no state of a failed attempt can leak into the next one. A fit is
- * accepted if it converges with chi2 > 0 and ndf > 0; exceptions of the fit (including an
- * unknown FitterType) count as a failed fit. The fit with the best chi2/ndf over the hypotheses
+ * accepted if it converges with chi2 > 0, ndf > 0 and chi2/ndf <= MaxChi2Ndf (no cut if
+ * MaxChi2Ndf <= 0); exceptions of the fit (including an unknown FitterType) count as a failed
+ * fit. The fit with the best chi2/ndf over the hypotheses
  * (only the first one if `singleEvaluation` is set) is adopted by this object, which then holds
- * the fitted track.
+ * the fitted track. A fit whose input (fit hits, seed, covariance, IP reference point, material
+ * setting and hypothesis) equals the input of a fit already run for this track is skipped: the
+ * fit is deterministic and that fit has failed.
  *
  * The GENFIT fit of one instance uses the specified fitting strategy and fills the track
  * states at the IP, the first hit and the last hit. If DAF is used and `FilterHits` is enabled,
@@ -1956,6 +2026,7 @@ bool GenfitTrack::FitCore(const std::string& FitterType, int debug_lvl, std::opt
  * @param RunFallback run the recovery chain after a failed primary attempt
  * @param particleHypotheses PDG codes to try (e.g. {11,13,211,321,2212}); must not be empty
  * @param singleEvaluation   fit only the first particle hypothesis
+ * @param MaxChi2Ndf         maximum chi2/ndf of an accepted fit (no cut if <= 0)
  *
  * @return true if the fit succeeded; on failure the object is unchanged and the track must be
  *         discarded
@@ -1964,7 +2035,8 @@ bool GenfitTrack::FitCore(const std::string& FitterType, int debug_lvl, std::opt
  */
 bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<double> Beta_init,
                       std::optional<double> Beta_final, std::optional<int> Beta_steps, std::optional<bool> FilterHits,
-                      bool RunFallback, const std::vector<int>& particleHypotheses, bool singleEvaluation) {
+                      bool RunFallback, const std::vector<int>& particleHypotheses, bool singleEvaluation,
+                      double MaxChi2Ndf) {
 
   if (particleHypotheses.empty()) {
     throw std::invalid_argument("GenfitTrack::Fit: empty particle hypothesis list");
@@ -2000,6 +2072,27 @@ bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<doubl
   };
   const std::size_t nAttempts = RunFallback ? attempts.size() : 1;
 
+  // Inputs of the fits already run for this track. The fit is deterministic and the chain stops
+  // at the first success, so an attempt whose input equals one of these would fail again: for
+  // example the forced z-based first arc of a non-looper, or the thinning of a track with fewer
+  // hits than the target. Such fits are skipped.
+  struct FitInput {
+    std::vector<std::size_t> fitHits;
+    TVector3 position, momentum, vpReferencePoint;
+    TMatrixDSym covariance;
+    int charge;
+    bool noMaterial;
+    int pdgCode;
+    bool operator==(const FitInput& other) const {
+      return fitHits == other.fitHits && position == other.position && momentum == other.momentum &&
+             vpReferencePoint == other.vpReferencePoint && charge == other.charge && noMaterial == other.noMaterial &&
+             pdgCode == other.pdgCode &&
+             std::equal(covariance.GetMatrixArray(), covariance.GetMatrixArray() + covariance.GetNoElements(),
+                        other.covariance.GetMatrixArray());
+    }
+  };
+  std::vector<FitInput> fittedInputs;
+
   for (std::size_t iAttempt = 0; iAttempt < nAttempts; ++iAttempt) {
 
     const HitSelection& selection = attempts[iAttempt].second;
@@ -2018,49 +2111,20 @@ bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<doubl
       trial->m_vpReferencePoint = m_vpReferencePoint;
       trial->m_circle = m_circle;
       trial->m_arcMode = selection.arcMode;
+      trial->m_siliconOnly = selection.siliconOnly;
+      trial->m_circleInliers = selection.circleInliers;
+      trial->m_thinTarget = selection.thinTarget;
       trial->InitializeTrack(m_radiusForDisplacedTracking, m_useFirstHitAsReference, m_initializationType,
                              m_trackStateLocation, m_initPosition, m_initMomentum, m_looperPTThreshold,
                              selection.seedOverride, m_sigmaD0, m_sigmaPhi, m_omegaFactor, m_z0Factor,
                              m_sigmaTanLambda);
 
-      // Hit selection: only the hits used for the fit (m_fitHits) are restricted, the output track
-      // keeps all its hits
-      auto hits = trial->m_edm4hepTrack.getTrackerHits();
-      auto& fitHits = trial->m_fitHits;
-
-      if (selection.siliconOnly) {
-        std::erase_if(fitHits, [&hits](std::size_t idx) { return !hits[idx].isA<edm4hep::TrackerHitPlane>(); });
-        if (fitHits.size() < 3) {
-          rejected = true; // fewer than 3 silicon hits: the attempt is skipped
-          break;
-        }
-      }
-
-      if (selection.circleInliers && !trial->SelectHitsRANSACCircleXY(3.0)) {
-        rejected = true; // fewer than 8 circle inliers: the attempt is skipped
+      // The hit restrictions of the attempt are applied by InitializeTrack(): no hits left means
+      // that the attempt is skipped (fewer than 3 silicon hits or fewer than 8 circle inliers)
+      const auto& fitHits = trial->m_fitHits;
+      if (fitHits.empty()) {
+        rejected = true;
         break;
-      }
-
-      const std::size_t n = fitHits.size();
-      const std::size_t target = static_cast<std::size_t>(std::max(selection.thinTarget, 0));
-      if (target >= 3 && n > target) {
-        std::vector<std::size_t> thinned;
-        thinned.reserve(target);
-        const std::size_t stride = (n + target - 1) / target;
-        for (std::size_t k = 0; k < n && thinned.size() < target; k += stride) {
-          thinned.push_back(fitHits[k]);
-        }
-        thinned.back() = fitHits.back(); // the last hit is always kept
-        fitHits = std::move(thinned);
-      }
-
-      if (selection.siliconOnly || target > 0) {
-        const auto firstPos = hits[fitHits.front()].getPosition();
-        const auto lastPos = hits[fitHits.back()].getPosition();
-        trial->m_firstHitReferencePoint =
-            TVector3(firstPos.x * dd4hep::mm, firstPos.y * dd4hep::mm, firstPos.z * dd4hep::mm);
-        trial->m_lastHitReferencePoint =
-            TVector3(lastPos.x * dd4hep::mm, lastPos.y * dd4hep::mm, lastPos.z * dd4hep::mm);
       }
 
       if (showFitDiagnostics) {
@@ -2078,22 +2142,33 @@ bool GenfitTrack::Fit(std::string FitterType, int debug_lvl, std::optional<doubl
         std::cout << std::endl;
       }
 
-      trial->CreateGenFitTrack(pdgCode, showFitDiagnostics ? 1 : 0);
+      const FitInput input{fitHits,          trial->m_posInit,          trial->m_momInit,     trial->m_vpReferencePoint,
+                           trial->m_covInit, trial->m_chargeHypothesis, selection.noMaterial, pdgCode};
+      const bool alreadyFitted = std::find(fittedInputs.begin(), fittedInputs.end(), input) != fittedInputs.end();
 
       bool isFit = false;
-      try {
-        isFit =
-            trial->FitCore(FitterType, debug_lvl, Beta_init, Beta_final, Beta_steps, FilterHits, selection.noMaterial);
-      } catch (const std::exception& e) {
+      if (alreadyFitted) {
         if (showFitDiagnostics) {
-          std::cout << "GenfitTrack: fit threw: " << e.what() << std::endl;
+          std::cout << "GenfitTrack: same input as a failed fit of this track, fit skipped" << std::endl;
+        }
+      } else {
+        fittedInputs.push_back(input);
+        trial->CreateGenFitTrack(pdgCode, showFitDiagnostics ? 1 : 0);
+        try {
+          isFit = trial->FitCore(FitterType, debug_lvl, Beta_init, Beta_final, Beta_steps, FilterHits,
+                                 selection.noMaterial);
+        } catch (const std::exception& e) {
+          if (showFitDiagnostics) {
+            std::cout << "GenfitTrack: fit threw: " << e.what() << std::endl;
+          }
         }
       }
 
       // Acceptance: a converged fit with a non-positive chi2 or ndf carries no fit-quality
-      // information and is not reported
+      // information and is not reported; a fit above MaxChi2Ndf counts as failed
       const auto& fitted_track = trial->m_edm4hepTrack;
-      if (!isFit || fitted_track.getChi2() <= 0 || fitted_track.getNdf() <= 0) {
+      if (!isFit || fitted_track.getChi2() <= 0 || fitted_track.getNdf() <= 0 ||
+          (MaxChi2Ndf > 0. && fitted_track.getChi2() / fitted_track.getNdf() > MaxChi2Ndf)) {
         if (showFitDiagnostics) {
           std::cout << "GenfitTrack: fit FAILED" << std::endl;
         }

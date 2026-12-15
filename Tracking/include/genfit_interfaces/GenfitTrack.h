@@ -102,7 +102,7 @@ public:
 
   bool Fit(std::string FitterType, int debug_lvl, std::optional<double> Beta_init, std::optional<double> Beta_final,
            std::optional<int> Beta_steps, std::optional<bool> FilterHits, bool RunFallback,
-           const std::vector<int>& particleHypotheses, bool singleEvaluation);
+           const std::vector<int>& particleHypotheses, bool singleEvaluation, double MaxChi2Ndf);
 
   void CreateFilteredHits(edm4hep::TrackerHitPlaneCollection& out);
 
@@ -194,6 +194,11 @@ private:
   int m_signedParticleHypothesis = 211;
   int m_chargeHypothesis = 1;
   int m_arcMode = 0;
+
+  // Hit restrictions of a recovery attempt of Fit(), applied by InitializeTrack() before the seed
+  bool m_siliconOnly = false;
+  bool m_circleInliers = false;
+  int m_thinTarget = 0;
 
   // InitializeTrack() configuration, replayed by every fit attempt of Fit()
   double m_radiusForDisplacedTracking = 0.; // [cm]
